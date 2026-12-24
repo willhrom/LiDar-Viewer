@@ -1,0 +1,171 @@
+"""Talks to the Slamtec RPLIDAR C1 over its USB serial adapter."""
+import math
+import random
+import threading
+import time
+
+import serial
+from serial.tools import list_ports
+
+BAUD = 460800
+STOP, SCAN, GET_INFO = b"\xa5\x25", b"\xa5\x20", b"\xa5\x50"
+INFO_HEADER = bytes.fromhex("a55a1400000004")
+SCAN_HEADER = bytes.fromhex("a55a0500004081")
+
+
+class LidarError(Exception):
+    """A problem worth showing to the user as it is."""
+
+
+def available_ports():
+    """Return [(device, description, is_likely_lidar)], likely ones first."""
+    # 0x10C4 is Silicon Labs, which makes the CP210x USB adapter chip.
+    ports = [(p.device, p.description, p.vid == 0x10C4)
+             for p in list_ports.comports()]
+    return sorted(ports, key=lambda p: not p[2])
+
+
+def parse_nodes(buf):
+    """Remove complete 5-byte measurements from buf.
+
+    Returns a list of (starts_new_turn, angle_deg, distance_mm).
+    """
+    out, i = [], 0
+    while i + 5 <= len(buf):
+        b = buf[i:i + 5]
+        start, inverse = b[0] & 1, (b[0] >> 1) & 1
+        angle = ((b[1] >> 1) | (b[2] << 7)) / 64.0
+        if start == inverse or not b[1] & 1 or angle >= 361:
+            i += 1  # out of step: slide along one byte
+            continue
+        out.append((bool(start), angle, (b[3] | (b[4] << 8)) / 4.0))
+        i += 5
+    del buf[:i]
+    return out
+
+
+class _Source:
+    """Runs _run() in a thread. The window polls status, latest and turns."""
+
+    def __init__(self):
+        self.status = "connecting"   # connecting, scanning, error or closed
+        self.message = ""
+        self.info = ""
+        self.latest = []             # newest full turn: [(angle_deg, distance_mm)]
+        self.turns = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._guarded, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(2)
+
+    def _publish(self, turn):
+        self.latest = turn
+        self.turns += 1
+
+    def _guarded(self):
+        try:
+            self._run()
+            self.status = "closed"
+        except LidarError as e:
+            self.message, self.status = str(e), "error"
+        except (serial.SerialException, OSError) as e:
+            self.message = f"Lost the connection to the lidar. ({e})"
+            self.status = "error"
+
+
+class Lidar(_Source):
+    def __init__(self, port):
+        super().__init__()
+        self.port = port
+
+    def _run(self):
+        try:
+            ser = serial.Serial(self.port, BAUD, timeout=0.2, write_timeout=1)
+        except (serial.SerialException, OSError) as e:
+            raise LidarError(f"Couldn't open {self.port}. Close any other program "
+                             f"using the lidar, then try again. ({e})") from e
+        try:
+            self._scan(ser)
+        finally:
+            try:
+                ser.write(STOP)
+                ser.flush()
+                time.sleep(0.05)
+            except (serial.SerialException, OSError):
+                pass
+            ser.close()
+
+    def _wait_for(self, ser, header, timeout):
+        buf, end = b"", time.monotonic() + timeout
+        while time.monotonic() < end and not self._stop.is_set():
+            buf = (buf + ser.read(1))[-len(header):]
+            if buf == header:
+                return True
+        return False
+
+    def _scan(self, ser):
+        ser.dtr = False
+        ser.write(STOP)
+        time.sleep(0.1)
+        ser.reset_input_buffer()
+
+        ser.write(GET_INFO)
+        if not self._wait_for(ser, INFO_HEADER, 3):
+            if self._stop.is_set():
+                return
+            raise LidarError(f"{self.port} opened, but no lidar answered. "
+                             "Check that you picked the right port.")
+        info = ser.read(20)
+        if len(info) == 20:
+            self.info = f"Firmware {info[2]}.{info[1]:02d}"
+
+        ser.write(SCAN)
+        if not self._wait_for(ser, SCAN_HEADER, 5):
+            if self._stop.is_set():
+                return
+            raise LidarError("The lidar answered but didn't start scanning. "
+                             "Unplug it, plug it back in and try again.")
+        self.status = "scanning"
+
+        buf, turn = bytearray(), []
+        last_data = time.monotonic()
+        while not self._stop.is_set():
+            data = ser.read(max(1, ser.in_waiting))
+            if data:
+                last_data = time.monotonic()
+            elif time.monotonic() - last_data > 3:
+                raise LidarError("The lidar stopped sending data. "
+                                 "Check the cable and connect again.")
+            buf += data
+            for new_turn, angle, dist in parse_nodes(buf):
+                if new_turn and turn:
+                    self._publish(turn)
+                    turn = []
+                if dist > 0:  # 0 means nothing was detected
+                    turn.append((angle, dist))
+
+
+class DemoLidar(_Source):
+    """A made-up 6 x 4 m room, for trying the app without a lidar."""
+
+    def _run(self):
+        self.info = "Simulated data"
+        self.status = "scanning"
+        while not self._stop.wait(0.1):
+            sweep = 1.2 * math.sin(time.monotonic() / 2)
+            turn = []
+            for i in range(500):
+                deg = i * 0.72
+                x, y = math.sin(math.radians(deg)), math.cos(math.radians(deg))
+                d = min(3 / max(abs(x), 1e-9), 2 / max(abs(y), 1e-9))
+                along = x * sweep + y * 1.2          # a person walking past
+                off = sweep ** 2 + 1.2 ** 2 - along ** 2
+                if along > 0 and off < 0.04:
+                    d = min(d, along - math.sqrt(0.04 - off))
+                turn.append((deg, d * 1000 + random.gauss(0, 8)))
+            self._publish(turn)
