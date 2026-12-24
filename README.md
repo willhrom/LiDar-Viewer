@@ -23,9 +23,26 @@ The app isn't code-signed, so Windows may show a SmartScreen warning the first t
 - **Save CSV** saves the current scan as angles and distances.
 - **Demo** shows simulated data, so you can try the app without a lidar.
 
-## 3D scan
+## 3D room scan, turned by hand
+
+You need something that rotates smoothly (a lazy Susan, a swivel stand) and `angle-guide.pdf`.
+
+1. Print `angle-guide.pdf` and tape it to the table. The guide stays still.
+2. Center the turning stand over the cross in the middle of the guide.
+3. Fix the lidar on its side on the stand, so its spinning face is vertical. Put its scan plane as
+   close to the center as you can. Leave slack in the cable for half a turn.
+4. Fix a pointer to the stand that reaches the marks, and line it up with 0.
+5. Connect the lidar, open **3D room scan**, choose **Turn by hand** and click **Start scan**.
+6. Turn to the angle shown, let go, press **Space** and wait for the beep. Repeat to the end.
+
+**Redo last** goes back one slice. **Stop** keeps what you have so far. Start with 10 degree steps
+to check the setup, then use 3 degree steps for a decent scan. Stand in the same place for every
+capture, or below the lidar's view, because it will record you too.
+
+## 3D room scan with an Arduino and servo
 
 You need an Arduino Uno R4, a 180-degree servo and a separate 5 V supply for the servo.
+Set **How will the lidar turn?** to **Arduino and servo**.
 
 **Wiring**
 
@@ -44,13 +61,13 @@ the **Servo** library if asked, and upload. Close the Serial Monitor afterwards.
 so its spinning face is vertical, and put its scan plane as close to the servo's axis as you can.
 Leave enough slack in the lidar's cable for half a turn.
 
-**Scanning**: connect the lidar, open the **3D scan** tab, pick the Arduino's port and click
+**Scanning**: connect the lidar, open the **3D room scan** tab, pick the Arduino's port and click
 **Start scan**. Keep hands and cables clear, because the servo can jump when it first moves.
 
-**Adjusting the result** (no rescan needed)
+## Adjusting the result (no rescan needed)
 
 - Floor isn't at the bottom, or is tilted: change **Rotate slices**, in 90 degree jumps first.
-- Room is mirrored: tick **Un-mirror**.
+- Room is mirrored: tick **Un-mirror the room**.
 - Walls don't meet or look doubled: change **Axis offset**.
 - The mount shows up in the middle: raise **Ignore within**.
 - Can't see inside: drag **Hide the top**.

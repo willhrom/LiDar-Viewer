@@ -10,6 +10,7 @@ from view3d import Tab3D
 
 BG, PANEL, GRID = "#10161c", "#1b242d", "#2f3d4a"
 TEXT, MUTED, DOT, NEAR = "#e8eef3", "#9fb0bf", "#4fd1c5", "#ffb454"
+VERSION = "2.0"
 DEMO = "Demo (no lidar needed)"
 RANGES = (1, 2, 4, 6, 8, 12)
 
@@ -24,10 +25,13 @@ class App:
         self.ports = {}
         self.mouse = None
 
-        root.title("C1 Viewer")
+        root.title(f"C1 Viewer {VERSION}")
         root.configure(bg=BG)
-        root.geometry("1040x860")
-        root.minsize(820, 700)
+        ui = max(1.0, root.winfo_fpixels("1i") / 96)  # Windows display scale
+        w = min(int(1100 * ui), root.winfo_screenwidth() - 40)
+        h = min(int(860 * ui), root.winfo_screenheight() - 110)
+        root.geometry(f"{w}x{h}+20+10")
+        root.minsize(min(w, int(820 * ui)), min(h, int(660 * ui)))
         root.protocol("WM_DELETE_WINDOW", self.quit)
 
         bar = tk.Frame(root, bg=PANEL, padx=12, pady=10)
@@ -45,12 +49,14 @@ class App:
         self.status.pack(side="bottom", fill="x")
         self.status.bind("<Configure>", lambda e: self.status.configure(
             wraplength=max(200, e.width - 24)))
+        ttk.Style(root).configure("TNotebook.Tab", padding=(22, 8),
+                                  font=("TkDefaultFont", 13, "bold"))
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="both", expand=True)
         live = tk.Frame(self.tabs, bg=BG)
         self.tabs.add(live, text="Live view")
         self.tab3d = Tab3D(self.tabs, lambda: self.source)
-        self.tabs.add(self.tab3d, text="3D scan")
+        self.tabs.add(self.tab3d, text="3D room scan")
 
         bar = tk.Frame(live, bg=BG, padx=12, pady=8)
         bar.pack(fill="x")
