@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           cd "$APP_DIR"
-          python -m pip install pyserial==3.5 pyinstaller==6.22.3
+          python -m pip install -r requirements.txt pyinstaller==6.22.3
           python -m unittest -v test_lidar
           python -m PyInstaller --noconfirm --onefile --windowed --name C1Viewer --distpath "$GITHUB_WORKSPACE/out" app.py
 
