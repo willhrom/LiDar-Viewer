@@ -1,13 +1,16 @@
 """The 3D scan tab."""
+import math
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import cloud
 from lidar import DemoLidar
-from turntable import Scan
+from turntable import SERVO, SPIN, STEP, Scan
 
 BG, PANEL, TEXT, MUTED, WARN = "#10161c", "#1b242d", "#e8eef3", "#9fb0bf", "#ffb454"
-HAND, SERVO = "Turn by hand", "Arduino and servo"
+METHODS = {"Spin it smoothly by hand": SPIN, "Turn by hand, step by step": STEP,
+           "Arduino and servo": SERVO}
 
 
 class Tab3D(tk.Frame):
@@ -17,6 +20,7 @@ class Tab3D(tk.Frame):
         self.scan = None
         self.seen = 0
         self.space_down = False
+        self.roll_found = False
         self.ports = {}
         self.points = self.colors = cloud.np.empty((0, 3))
         self.yaw, self.pitch, self.zoom = 30.0, 35.0, 1.0
@@ -34,8 +38,8 @@ class Tab3D(tk.Frame):
         self.save_btn.pack(fill="x", side="bottom", pady=(6, 0))
 
         self._label(side, "How will the lidar turn?")
-        self.method = ttk.Combobox(side, state="readonly", values=[HAND, SERVO])
-        self.method.set(HAND)
+        self.method = ttk.Combobox(side, state="readonly", values=list(METHODS))
+        self.method.current(0)
         self.method.bind("<<ComboboxSelected>>", lambda _: self.on_method())
         self.method.pack(fill="x", pady=(2, 6))
         slot = tk.Frame(side, bg=PANEL)  # shows the Arduino port only when needed
@@ -64,7 +68,7 @@ class Tab3D(tk.Frame):
                                       command=self.capture)
         self.capture_btn.pack(side="left", fill="x", expand=True)
         self.redo_btn = ttk.Button(self.hand_row, text="Redo last", command=self.redo)
-        self.redo_btn.pack(side="left", padx=(6, 0))
+        self.on_method()
         self.progress = ttk.Progressbar(side)
         self.progress.pack(fill="x", pady=6)
         self.note = tk.Label(side, bg=PANEL, fg=TEXT, justify="left", anchor="nw",
@@ -85,6 +89,8 @@ class Tab3D(tk.Frame):
         self.cut = ttk.Scale(side, from_=0, to=100, command=lambda _: self.request())
         self.cut.pack(fill="x")
 
+        self.dial = tk.Canvas(self, width=int(170 * ui), height=int(170 * ui), bg=PANEL,
+                              highlightthickness=0)
         self.view = tk.Label(self, bg=BG, bd=0)
         self.view.place(x=wide, y=0, relwidth=1, relheight=1, width=-wide)
         self.hint = tk.Label(self, bg=BG, fg=MUTED, text="Drag to turn, scroll to zoom")
@@ -137,10 +143,16 @@ class Tab3D(tk.Frame):
         self.note.configure(text=text, fg=WARN if warn else TEXT)
 
     def on_method(self):
-        if self.method.get() == SERVO:
+        mode = METHODS[self.method.get()]
+        if mode == SERVO:
             self.port_row.pack(fill="x")
         else:
             self.port_row.pack_forget()
+        self.step["state"] = "disabled" if mode == SPIN else "readonly"
+        if mode == SPIN:
+            self.redo_btn.pack_forget()
+        else:
+            self.redo_btn.pack(side="left", padx=(6, 0))
 
     def capture(self):
         if self.busy:
@@ -166,22 +178,25 @@ class Tab3D(tk.Frame):
         if not source or source.status != "scanning":
             self.say("Connect the lidar first, using Port and Connect at the top.", True)
             return
-        port, by_hand = None, self.method.get() == HAND
-        if not by_hand and not isinstance(source, DemoLidar):
+        port, mode = None, METHODS[self.method.get()]
+        if mode == SERVO and not isinstance(source, DemoLidar):
             port = self.ports.get(self.port.get())
             if not port or port == source.port:
                 self.say("Pick the Arduino's port. It must be a different port from "
                          "the lidar's.", True)
                 return
-        self.begin(source, port, int(self.step.get().split("°")[0]), by_hand)
+        self.begin(source, port, int(self.step.get().split("°")[0]), mode)
 
-    def begin(self, source, port, step, by_hand=False):
-        self.scan = Scan(source, port, step, by_hand)
+    def begin(self, source, port, step, mode=SERVO):
+        self.scan = Scan(source, port, step, mode)
         self.seen = 0
-        self.progress.configure(maximum=len(self.scan.angles), value=0)
+        if mode == SPIN and self.roll_found:
+            self.roll.set(0)  # it belonged to the last spin
+        self.progress.configure(
+            maximum=self.scan.pace if mode == SPIN else len(self.scan.angles), value=0)
         self.go["text"] = "Stop"
         self.method["state"] = self.step["state"] = "disabled"
-        if by_hand:
+        if mode != SERVO:
             self.hand_row.pack(fill="x")
             self.note["height"] = 3
             self.view.focus_set()
@@ -200,14 +215,20 @@ class Tab3D(tk.Frame):
             return
         state, count = scan.state, len(scan.slices)
         version = scan.version
-        if version != self.seen and (scan.by_hand or version - self.seen >= 4
-                                     or not scan.active):
-            if scan.by_hand and scan.active:
+        every = {SPIN: 15, STEP: 1, SERVO: 4}[scan.mode]
+        if version - self.seen >= every or version != self.seen and not scan.active:
+            if scan.mode == STEP and scan.active:
                 self.bell()
             self.seen = version
-            self.progress["value"] = count
+            if scan.mode != SPIN:
+                self.progress["value"] = count
+            if not scan.active and scan.roll is not None:
+                self.roll.set(f"{scan.roll:.1f}")
+                self.roll_found = True
             self.rebuild()
-        if scan.by_hand and scan.active:
+        if scan.mode == SPIN and scan.active:
+            self.show_spin(scan)
+        elif scan.mode == STEP and scan.active:
             ready = state == "waiting"
             self.capture_btn["state"] = "normal" if ready else "disabled"
             self.redo_btn["state"] = "normal" if ready and count else "disabled"
@@ -220,11 +241,53 @@ class Tab3D(tk.Frame):
         elif state in ("done", "stopped", "error"):
             self.go["text"] = "Start scan"
             self.hand_row.pack_forget()
+            self.dial.place_forget()
             self.note["height"] = 5
             self.method["state"] = self.step["state"] = "readonly"
-            self.say({"done": f"Done: {len(self.points):,} points.",
+            self.on_method()
+            done = f"Done: {len(self.points):,} points."
+            if scan.mode == SPIN and state == "done":
+                self.bell()
+                done += f" One circle took {scan.circle:.0f} seconds."
+                if scan.uneven:
+                    done += (" The speed changed a lot, so the shape may be off. "
+                             "Try again more evenly.")
+            self.say({"done": done,
                       "stopped": f"Stopped after {count} slices.",
-                      "error": scan.message}[state], state == "error")
+                      "error": scan.message}[state], state == "error" or scan.uneven)
+
+    def show_spin(self, scan):
+        """Guide the user through a spin scan."""
+        if scan.state == "waiting":
+            self.capture_btn.configure(text="Start recording (Space)", state="normal")
+            self.big["text"] = "Start spinning"
+            self.say("Get the lidar turning slowly and evenly, then press Space.")
+        elif scan.state == "recording":
+            spent = time.monotonic() - scan.started
+            self.capture_btn.configure(text="Finish (Space)", state="normal")
+            self.big["text"] = f"{spent:.0f} s"
+            self.progress["value"] = min(spent, scan.pace)
+            self.say("Keep pace with the dial. Go a little past one full circle, "
+                     "then press Space.")
+            self.draw_dial(spent / scan.pace)
+        elif scan.state == "working":
+            self.capture_btn["state"] = "disabled"
+            self.big["text"] = "Working..."
+            self.say("Finding out how fast it was turning.")
+
+    def draw_dial(self, circles):
+        c, size = self.dial, int(self.dial["width"])
+        self.dial.place(relx=1, x=-14, y=14, anchor="ne")
+        tk.Misc.lift(self.dial)  # above the 3D picture
+        c.delete("all")
+        mid, r = size / 2, size * 0.40
+        c.create_oval(mid - r, mid - r, mid + r, mid + r, outline=MUTED, width=2)
+        c.create_line(mid, mid - r - 6, mid, mid - r + 10, fill=TEXT, width=3)
+        a = -2 * math.pi * circles  # counterclockwise, like the lidar
+        c.create_line(mid, mid, mid + r * math.sin(a), mid - r * math.cos(a),
+                      fill=WARN, width=5, arrow="last", arrowshape=(16, 18, 7))
+        if circles >= 1:
+            c.create_text(mid, mid + r * 0.5, text="Finish soon", fill=TEXT)
 
     # Showing --------------------------------------------------------------
     def rebuild(self):

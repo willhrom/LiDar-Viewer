@@ -6,11 +6,12 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from lidar import DemoLidar, Lidar, available_ports
+from turntable import SPIN
 from view3d import Tab3D
 
 BG, PANEL, GRID = "#10161c", "#1b242d", "#2f3d4a"
 TEXT, MUTED, DOT, NEAR = "#e8eef3", "#9fb0bf", "#4fd1c5", "#ffb454"
-VERSION = "2.0"
+VERSION = "2.1"
 DEMO = "Demo (no lidar needed)"
 RANGES = (1, 2, 4, 6, 8, 12)
 
@@ -263,7 +264,8 @@ def main():
 
         def scan3d():
             app.tabs.select(1)
-            app.tab3d.begin(app.source, None, 5)
+            app.tab3d.begin(app.source, None, 5, SPIN)
+            root.after(1000, app.tab3d.capture)
             poll()
 
         def poll():

@@ -6,6 +6,7 @@ def build_cloud(slices, roll=0.0, offset_mm=0.0, min_mm=150.0, reverse=False):
     """Return an (n, 3) array in metres, with z up and the lidar at the origin.
 
     slices: [(turntable_deg, [(angle_deg, distance_mm), ...]), ...]
+            turntable_deg is one number, or an array with one per point.
     The lidar lies on its side, so each slice is a vertical plane.
     roll: how far to rotate each slice so the floor comes out level and down.
     offset_mm: how far the scan plane sits from the turntable's axis,
@@ -16,8 +17,11 @@ def build_cloud(slices, roll=0.0, offset_mm=0.0, min_mm=150.0, reverse=False):
         if not points:
             continue
         a = np.asarray(points, dtype=np.float64)
-        a = a[a[:, 1] >= min_mm]
-        t = np.radians(-table_deg if reverse else table_deg)
+        keep = a[:, 1] >= min_mm
+        a = a[keep]
+        t = np.radians(np.asarray(table_deg, dtype=np.float64))
+        t = t[keep] if t.ndim else t
+        t = -t if reverse else t
         ang, d = np.radians(a[:, 0] + roll), a[:, 1] / 1000
         across, up = d * np.sin(ang), d * np.cos(ang)
         off = offset_mm / 1000

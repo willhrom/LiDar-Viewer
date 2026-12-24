@@ -3,7 +3,8 @@ import unittest
 
 from cloud import build_cloud
 from lidar import DemoLidar, parse_nodes
-from turntable import Scan
+import spin
+from turntable import STEP, Scan
 
 
 def node(start, angle, dist):
@@ -58,7 +59,7 @@ class HandScanTest(unittest.TestCase):
     def test_capture_redo_and_finish(self):
         lidar = DemoLidar()
         lidar.start()
-        scan = Scan(lidar, None, 60, by_hand=True)
+        scan = Scan(lidar, None, 60, STEP)
         scan.HAND_SETTLE = 0.05
         scan.start()
         try:
@@ -78,6 +79,43 @@ class HandScanTest(unittest.TestCase):
         finally:
             scan.cancel(wait=True)
             lidar.close()
+
+
+class SpinTest(unittest.TestCase):
+    def spin(self, degrees_at, count):
+        """Simulate a spin; the lidar's zero mark is 40 degrees from vertical."""
+        turns = []
+        for k in range(count):
+            t = k * 0.1
+            points = DemoLidar._vertical_slice(degrees_at(t), degrees_at(t + 0.1))
+            turns.append((t, t + 0.1, [((a - 40) % 360, d) for a, d in points]))
+        return turns
+
+    def test_finds_speed_and_which_way_is_up(self):
+        turns = self.spin(lambda t: 12 * t, 340)
+        times, degrees, roll, circle = spin.solve(turns)
+        self.assertAlmostEqual(circle, 30, delta=0.5)
+        self.assertAlmostEqual(roll, 40, delta=1)
+        c = build_cloud(spin.to_slices(turns, times, degrees), roll=roll)
+        for size, want in zip(sorted(c.max(axis=0) - c.min(axis=0)), (2.6, 4, 6)):
+            self.assertAlmostEqual(size, want, delta=0.25)
+
+    def test_follows_a_spin_that_slows_down(self):
+        # It loses about a quarter of its speed. A spin that drops to half speed is
+        # beyond what the solver can follow, so uneven() has to flag that one.
+        real = lambda t: 14 * t - 0.05 * t * t
+        times, degrees, _, _ = spin.solve(self.spin(real, 325))
+        error = degrees - [real(t) - real(times[0]) for t in times]
+        self.assertLess(abs(error).max(), 6)
+        self.assertFalse(spin.uneven(times, degrees))
+
+    def test_flags_a_very_uneven_spin(self):
+        times, degrees, _, _ = spin.solve(self.spin(lambda t: 14 * t - 0.09 * t * t, 385))
+        self.assertTrue(spin.uneven(times, degrees))
+
+    def test_rejects_a_lidar_that_is_not_turning(self):
+        with self.assertRaises(spin.SpinError):
+            spin.solve(self.spin(lambda t: 30, 200))
 
 
 if __name__ == "__main__":

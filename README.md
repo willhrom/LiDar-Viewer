@@ -23,7 +23,22 @@ The app isn't code-signed, so Windows may show a SmartScreen warning the first t
 - **Save CSV** saves the current scan as angles and distances.
 - **Demo** shows simulated data, so you can try the app without a lidar.
 
-## 3D room scan, turned by hand
+## 3D room scan: spin it smoothly (easiest)
+
+1. Fix the lidar on its side on something that spins smoothly, like a lazy Susan, with its spinning
+   face vertical and its middle over the center. Put a bit of tape on the stand and one on the table
+   so you can tell when it has gone all the way round.
+2. Leave enough loose cable for a bit more than one full circle. Unwind it between scans.
+3. Connect the lidar, open **3D room scan**, choose **Spin it smoothly by hand** and click
+   **Start scan**.
+4. Get it turning slowly counterclockwise, then press **Space**.
+5. Keep pace with the dial, about one minute per circle. Go a little past one full circle, then
+   press **Space** again.
+
+The app works out how fast it was turning, and which way is up, from the scan itself. Evenness
+matters more than the exact speed: jerky turning makes walls look wavy.
+
+## 3D room scan: step by step
 
 You need something that rotates smoothly (a lazy Susan, a swivel stand) and `angle-guide.pdf`.
 
@@ -32,7 +47,7 @@ You need something that rotates smoothly (a lazy Susan, a swivel stand) and `ang
 3. Fix the lidar on its side on the stand, so its spinning face is vertical. Put its scan plane as
    close to the center as you can. Leave slack in the cable for half a turn.
 4. Fix a pointer to the stand that reaches the marks, and line it up with 0.
-5. Connect the lidar, open **3D room scan**, choose **Turn by hand** and click **Start scan**.
+5. Connect the lidar, open **3D room scan**, choose **Turn by hand, step by step** and click **Start scan**.
 6. Turn to the angle shown, let go, press **Space** and wait for the beep. Repeat to the end.
 
 **Redo last** goes back one slice. **Stop** keeps what you have so far. Start with 10 degree steps

@@ -1,11 +1,14 @@
-"""Collects one lidar slice per step, turned by the Arduino or by hand."""
+"""Collects the lidar slices for a 3D scan, turned by the Arduino or by hand."""
 import queue
 import threading
 import time
 
 import serial
 
+import spin
 from lidar import LidarError
+
+SERVO, STEP, SPIN = "servo", "step", "spin"
 
 
 class Turntable:
@@ -63,9 +66,14 @@ class Scan:
     HAND_SETTLE = 0.5   # longer, because pressing the key can shake the desk
     HAND_TURNS = 3      # lidar turns to combine in each hand-turned slice
 
-    def __init__(self, source, port, step, by_hand=False):
+    def __init__(self, source, port, step, mode=SERVO):
         self.source, self.port = source, port   # port None: demo, or by hand
-        self.by_hand = by_hand
+        self.mode = mode
+        self.roll = None       # found by a spin scan: turns the floor level
+        self.uneven = False    # a spin scan whose speed changed too much
+        self.circle = 0.0      # found by a spin scan: seconds per circle
+        self.pace = getattr(source, "SPIN_SECONDS", 60)  # suggested, per circle
+        self.started = 0.0     # when recording began
         self.target = 0        # the angle to turn to next, when by hand
         self.version = 0       # goes up whenever slices changes
         self._commands = queue.SimpleQueue()
@@ -85,12 +93,15 @@ class Scan:
 
     @property
     def active(self):
-        return self.state in ("starting", "waiting", "scanning")
+        return self.state in ("starting", "waiting", "scanning", "recording",
+                              "working")
 
     def capture(self):
         if self.state == "waiting":
             self.state = "scanning"
             self._commands.put("capture")
+        elif self.state == "recording":
+            self._commands.put("finish")
 
     def redo(self):
         """Drop the last hand-turned slice and go back to its angle."""
@@ -103,15 +114,63 @@ class Scan:
             self.state = "stopped" if self._stop.is_set() else "done"
         except LidarError as e:
             self.message, self.state = str(e), "error"
+        except spin.SpinError as e:
+            self.message, self.state = str(e), "error"
         except (serial.SerialException, OSError) as e:
             self.message = f"Lost the connection to the turntable. ({e})"
             self.state = "error"
 
     def _run(self):
-        if self.by_hand:
+        if self.mode == SPIN:
+            self._run_spin()
+        elif self.mode == STEP:
             self._run_by_hand()
         else:
             self._run_servo()
+
+    def _run_spin(self):
+        self.state = "waiting"
+        if self._next_command() is None:
+            return
+        demo = hasattr(self.source, "spin")
+        turns = []
+
+        def record(start, end, points):
+            turns.append((start, end, points))
+            # A preview that assumes the suggested pace. The real speed comes later.
+            angle = (end - self.started) / self.pace * 360
+            if angle <= 360:
+                self.slices.append((angle, points))
+                self.version += 1
+
+        self.started = time.monotonic()
+        if demo:
+            self.source.spin(True)
+        self.source.listener = record
+        self.state = "recording"
+        try:
+            while True:
+                try:
+                    self._commands.get(timeout=0.1)
+                    break
+                except queue.Empty:
+                    pass
+                if self._stop.is_set():
+                    return
+                if self.source.status != "scanning":
+                    raise LidarError("The lidar disconnected during the scan.")
+                spent = time.monotonic() - self.started
+                if spent > 300 or demo and spent > self.pace * 1.12:
+                    break
+        finally:
+            self.source.listener = None
+            if demo:
+                self.source.spin(False)
+        self.state = "working"
+        times, degrees, self.roll, self.circle = spin.solve(turns)
+        self.uneven = spin.uneven(times, degrees)
+        self.slices = spin.to_slices(turns, times, degrees)
+        self.version += 1
 
     def _run_by_hand(self):
         demo = DemoTurntable(self.source) if hasattr(self.source, "table_deg") else None

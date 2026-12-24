@@ -57,6 +57,8 @@ class _Source:
         self.info = ""
         self.latest = []             # newest full turn: [(angle_deg, distance_mm)]
         self.turns = 0
+        self.listener = None         # called with (start, end, points) for each turn
+        self._turn_start = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._guarded, daemon=True)
 
@@ -68,8 +70,13 @@ class _Source:
         self._thread.join(2)
 
     def _publish(self, turn):
+        now, start = time.monotonic(), self._turn_start
+        self._turn_start = now
         self.latest = turn
         self.turns += 1
+        listener = self.listener
+        if listener and start is not None:
+            listener(start, now, turn)
 
     def _guarded(self):
         try:
@@ -157,12 +164,26 @@ class Lidar(_Source):
 class DemoLidar(_Source):
     """A made-up 6 x 4 m room, for trying the app without a lidar."""
 
-    table_deg = None  # set during a 3D demo scan
+    table_deg = None    # set during a 3D demo scan
+    SPIN_SECONDS = 20   # the demo's time for one circle
+    _spin_start = None
+
+    def spin(self, on):
+        self._spin_start = time.monotonic() if on else None
+
+    def _spin_deg(self, when):
+        t = (when - self._spin_start) / self.SPIN_SECONDS
+        return 360 * (t + 0.01 * math.sin(2 * math.pi * 1.3 * t))  # a bit uneven
 
     def _run(self):
         self.info = "Simulated data"
         self.status = "scanning"
         while not self._stop.wait(0.1):
+            if self._spin_start is not None:
+                now = time.monotonic()
+                self._publish(self._vertical_slice(
+                    self._spin_deg(self._turn_start or now), self._spin_deg(now)))
+                continue
             if self.table_deg is not None:
                 self._publish(self._vertical_slice(self.table_deg))
                 continue
@@ -180,11 +201,13 @@ class DemoLidar(_Source):
             self._publish(turn)
 
     @staticmethod
-    def _vertical_slice(table_deg):
+    def _vertical_slice(table_deg, end_deg=None):
         """The same room in 3D: 2.6 m high with a table-sized box in it."""
         boxes = [((-3, -2, -1.2), (3, 2, 1.4)), ((1.2, -0.6, -1.2), (2.2, 0.8, -0.4))]
-        t, turn = math.radians(table_deg), []
+        moved = 0 if end_deg is None else end_deg - table_deg
+        turn = []
         for i in range(500):
+            t = math.radians(table_deg + moved * i / 500)
             a = math.radians(i * 0.72)
             ray = (-math.sin(a) * math.sin(t), math.sin(a) * math.cos(t), math.cos(a))
             best = float("inf")
