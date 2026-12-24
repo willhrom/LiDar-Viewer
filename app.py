@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from lidar import DemoLidar, Lidar, available_ports
+from view3d import Tab3D
 
 BG, PANEL, GRID = "#10161c", "#1b242d", "#2f3d4a"
 TEXT, MUTED, DOT, NEAR = "#e8eef3", "#9fb0bf", "#4fd1c5", "#ffb454"
@@ -25,8 +26,8 @@ class App:
 
         root.title("C1 Viewer")
         root.configure(bg=BG)
-        root.geometry("900x860")
-        root.minsize(640, 520)
+        root.geometry("1040x860")
+        root.minsize(820, 700)
         root.protocol("WM_DELETE_WINDOW", self.quit)
 
         bar = tk.Frame(root, bg=PANEL, padx=12, pady=10)
@@ -38,6 +39,21 @@ class App:
         self.refresh_btn.pack(side="left")
         self.connect_btn = ttk.Button(bar, text="Connect", command=self.toggle)
         self.connect_btn.pack(side="left", padx=6)
+
+        self.status = tk.Label(root, bg=PANEL, fg=TEXT, anchor="w", justify="left",
+                               padx=12, pady=8)
+        self.status.pack(side="bottom", fill="x")
+        self.status.bind("<Configure>", lambda e: self.status.configure(
+            wraplength=max(200, e.width - 24)))
+        self.tabs = ttk.Notebook(root)
+        self.tabs.pack(fill="both", expand=True)
+        live = tk.Frame(self.tabs, bg=BG)
+        self.tabs.add(live, text="Live view")
+        self.tab3d = Tab3D(self.tabs, lambda: self.source)
+        self.tabs.add(self.tab3d, text="3D scan")
+
+        bar = tk.Frame(live, bg=BG, padx=12, pady=8)
+        bar.pack(fill="x")
         self.save_btn = ttk.Button(bar, text="Save CSV", command=self.save,
                                    state="disabled")
         self.save_btn.pack(side="right")
@@ -46,14 +62,9 @@ class App:
         self.range.set("6 m")
         self.range.bind("<<ComboboxSelected>>", lambda _: self.redraw())
         self.range.pack(side="right", padx=(6, 12))
-        tk.Label(bar, text="Range", bg=PANEL, fg=TEXT).pack(side="right")
+        tk.Label(bar, text="Range", bg=BG, fg=TEXT).pack(side="right")
 
-        self.status = tk.Label(root, bg=PANEL, fg=TEXT, anchor="w", justify="left",
-                               padx=12, pady=8)
-        self.status.pack(side="bottom", fill="x")
-        self.status.bind("<Configure>", lambda e: self.status.configure(
-            wraplength=max(200, e.width - 24)))
-        self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0)
+        self.canvas = tk.Canvas(live, bg=BG, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _: self.redraw())
         self.canvas.bind("<Motion>", self.on_mouse)
@@ -73,7 +84,10 @@ class App:
         names = list(self.ports) + [DEMO]
         self.port["values"] = names
         self.port.set(before if before in names and before != DEMO else names[0])
-        if any(likely for _, _, likely in found):
+        arduino = next((label for label, (_, _, kind) in zip(self.ports, found)
+                        if kind == "arduino"), None)
+        self.tab3d.set_ports(dict(self.ports), arduino)
+        if any(kind == "lidar" for _, _, kind in found):
             self.say("Lidar adapter found. Click Connect.")
         elif found:
             self.say("Pick the lidar's port, then click Connect.")
@@ -97,6 +111,7 @@ class App:
         self.source.start()
 
     def disconnect(self):
+        self.tab3d.cancel()
         if self.source:
             self.source.close()
             self.source = None
@@ -109,6 +124,7 @@ class App:
         self.root.destroy()
 
     def tick(self):
+        self.tab3d.tick()
         src = self.source
         if src and src.status == "error":
             message = src.message
@@ -118,7 +134,10 @@ class App:
             self.drawn_turn = src.turns
             self.points = src.latest
             self.save_btn["state"] = "normal"
-            self.draw_points()
+            if self.tabs.index("current") == 0:
+                self.draw_points()
+            else:
+                self.say(f"Lidar connected.   {src.info}")
         self.root.after(50, self.tick)
 
     # Drawing --------------------------------------------------------------
@@ -228,13 +247,27 @@ def main():
     root = tk.Tk()
     app = App(root)
     if "--selftest" in sys.argv:
-        # Used by the GitHub build: run the demo briefly, then report by exit code.
+        # Used by the GitHub build: run both demos, then report by exit code.
         result = []
+
+        def finish():
+            result.append(len(app.points) > 100 and len(app.tab3d.points) > 10000
+                          and app.tab3d.scan.state == "done")
+            app.quit()
+
+        def scan3d():
+            app.tabs.select(1)
+            app.tab3d.begin(app.source, None, 5)
+            poll()
+
+        def poll():
+            root.after(200, poll if app.tab3d.busy else finish)
+
         app.port.set(DEMO)
         app.toggle()
-        root.after(3000, lambda: (result.append(len(app.points)), app.quit()))
+        root.after(1500, scan3d)
         root.mainloop()
-        sys.exit(0 if result and result[0] > 100 else 1)
+        sys.exit(0 if result == [True] else 1)
     root.mainloop()
 
 

@@ -18,11 +18,15 @@ class LidarError(Exception):
 
 
 def available_ports():
-    """Return [(device, description, is_likely_lidar)], likely ones first."""
+    """Return [(device, description, kind)], with likely lidars first.
+
+    kind is "lidar", "arduino" or "".
+    """
     # 0x10C4 is Silicon Labs, which makes the CP210x USB adapter chip.
-    ports = [(p.device, p.description, p.vid == 0x10C4)
+    kinds = {0x10C4: "lidar", 0x2341: "arduino"}
+    ports = [(p.device, p.description or "", kinds.get(p.vid, ""))
              for p in list_ports.comports()]
-    return sorted(ports, key=lambda p: not p[2])
+    return sorted(ports, key=lambda p: ("lidar", "", "arduino").index(p[2]))
 
 
 def parse_nodes(buf):
@@ -153,10 +157,15 @@ class Lidar(_Source):
 class DemoLidar(_Source):
     """A made-up 6 x 4 m room, for trying the app without a lidar."""
 
+    table_deg = None  # set during a 3D demo scan
+
     def _run(self):
         self.info = "Simulated data"
         self.status = "scanning"
         while not self._stop.wait(0.1):
+            if self.table_deg is not None:
+                self._publish(self._vertical_slice(self.table_deg))
+                continue
             sweep = 1.2 * math.sin(time.monotonic() / 2)
             turn = []
             for i in range(500):
@@ -169,3 +178,23 @@ class DemoLidar(_Source):
                     d = min(d, along - math.sqrt(0.04 - off))
                 turn.append((deg, d * 1000 + random.gauss(0, 8)))
             self._publish(turn)
+
+    @staticmethod
+    def _vertical_slice(table_deg):
+        """The same room in 3D: 2.6 m high with a table-sized box in it."""
+        boxes = [((-3, -2, -1.2), (3, 2, 1.4)), ((1.2, -0.6, -1.2), (2.2, 0.8, -0.4))]
+        t, turn = math.radians(table_deg), []
+        for i in range(500):
+            a = math.radians(i * 0.72)
+            ray = (-math.sin(a) * math.sin(t), math.sin(a) * math.cos(t), math.cos(a))
+            best = float("inf")
+            for low, high in boxes:
+                near, far = -1e9, 1e9
+                for k in range(3):
+                    v = ray[k] if abs(ray[k]) > 1e-9 else 1e-9
+                    one, two = low[k] / v, high[k] / v
+                    near, far = max(near, min(one, two)), min(far, max(one, two))
+                if far >= max(near, 0):  # inside the room, outside the box
+                    best = min(best, near if near > 0 else far)
+            turn.append((i * 0.72, best * 1000 + random.gauss(0, 8)))
+        return turn
