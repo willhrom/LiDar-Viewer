@@ -1,0 +1,48 @@
+name: Build Windows app
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Find the app
+        shell: bash
+        run: |
+          file=$(find . -name app.py -not -path "./.git/*" | head -n 1)
+          if [ -z "$file" ]; then echo "::error::app.py is not in this repository"; exit 1; fi
+          echo "APP_DIR=$(dirname "$file")" >> "$GITHUB_ENV"
+
+      - name: Test and build
+        shell: bash
+        run: |
+          cd "$APP_DIR"
+          python -m pip install -r requirements.txt pyinstaller==6.22.3
+          python -m unittest -v test_lidar
+          python -m PyInstaller --noconfirm --onefile --windowed --name C1Viewer --distpath "$GITHUB_WORKSPACE/out" app.py
+
+      - name: Check that the app starts
+        shell: pwsh
+        run: |
+          $p = Start-Process out/C1Viewer.exe -ArgumentList "--selftest" -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(90000)) { $p.Kill($true); throw "The app did not finish its self-test" }
+          if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: C1Viewer-windows
+          path: out/C1Viewer.exe
+          if-no-files-found: error
