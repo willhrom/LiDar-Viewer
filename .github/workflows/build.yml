@@ -5,12 +5,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write        # so that it can publish releases, which the app updates from
 
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
 
@@ -24,6 +24,7 @@ jobs:
           file=$(find . -name app.py -not -path "./.git/*" | head -n 1)
           if [ -z "$file" ]; then echo "::error::app.py is not in this repository"; exit 1; fi
           echo "APP_DIR=$(dirname "$file")" >> "$GITHUB_ENV"
+          echo "VERSION=$(sed -n 's/^VERSION = "\([0-9.]*\)".*/\1/p' "$file")" >> "$GITHUB_ENV"
 
       - name: Test and build
         shell: bash
@@ -31,18 +32,46 @@ jobs:
           cd "$APP_DIR"
           python -m pip install -r requirements.txt pyinstaller==6.22.3
           python -m unittest -v test_lidar
-          python -m PyInstaller --noconfirm --onefile --windowed --name C1Viewer --distpath "$GITHUB_WORKSPACE/out" app.py
-
-      - name: Check that the app starts
-        shell: pwsh
-        run: |
-          $p = Start-Process out/C1Viewer.exe -ArgumentList "--selftest" -PassThru
-          $null = $p.Handle
-          if (-not $p.WaitForExit(90000)) { $p.Kill($true); throw "The app did not finish its self-test" }
-          if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
+          python -m PyInstaller --noconfirm --onefile --windowed --icon icon.ico --name C1Viewer --distpath "$GITHUB_WORKSPACE/out" app.py
 
       - uses: actions/upload-artifact@v6
         with:
           name: C1Viewer-windows
           path: out/C1Viewer.exe
           if-no-files-found: error
+
+      - name: Check that the app starts, installs and uninstalls
+        shell: pwsh
+        run: |
+          function Run($file, $words, $seconds) {
+            $p = Start-Process $file -ArgumentList $words -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit($seconds * 1000)) { $p.Kill($true); throw "$words did not finish" }
+            if ($p.ExitCode -ne 0) { throw "$words failed with exit code $($p.ExitCode)" }
+          }
+          $exe = "$env:LOCALAPPDATA\Programs\C1 Viewer\C1Viewer.exe"
+          $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'C1 Viewer.lnk'
+          $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\C1Viewer'
+          Run out/C1Viewer.exe "--selftest" 120
+          Run out/C1Viewer.exe "--install --quiet" 90
+          foreach ($path in $exe, $link, $entry) { if (-not (Test-Path $path)) { throw "$path is missing" } }
+          $old = Start-Process $exe -ArgumentList "--selftest" -PassThru     # updating while it's open
+          Start-Sleep 8
+          Run out/C1Viewer.exe "--install --quiet" 120
+          Run $exe "--selftest" 120
+          Run $exe "--uninstall --quiet" 60
+          Start-Sleep 12
+          foreach ($path in $exe, $link, $entry) { if (Test-Path $path) { throw "$path was left behind" } }
+
+      - name: Publish this version
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "Version $VERSION is already out. Raise VERSION in app.py to publish a new one."
+          else
+            gh release create "v$VERSION" out/C1Viewer.exe --target "$GITHUB_SHA" \
+              --title "C1 Viewer $VERSION" --notes "Download C1Viewer.exe and open it."
+          fi
