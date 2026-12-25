@@ -62,7 +62,7 @@ class DemoTurntable:
 
 class Scan:
     """One 3D scan, run in a thread. The window polls state and slices."""
-    SETTLE = 0.15       # seconds for the servo to stop shaking
+    SETTLE = 0.25       # seconds for the servo to stop shaking
     HAND_SETTLE = 0.5   # longer, because pressing the key can shake the desk
     HAND_TURNS = 3      # lidar turns to combine in each hand-turned slice
 
@@ -218,7 +218,8 @@ class Scan:
                 if self._stop.is_set():
                     return
                 table.turn_to(angle)
-                if self._stop.wait(self.SETTLE):
+                # The first move can be a long one, and small servos lag behind.
+                if self._stop.wait(1.0 if angle == self.angles[0] else self.SETTLE):
                     return
                 self.state = "scanning"
                 points = self._fresh_turn()
@@ -244,6 +245,19 @@ class Scan:
             seen = self.source.turns
             points = points + self.source.latest
         return points
+
+
+class SavedSteps(Scan):
+    """A stepped scan read from a raw data file: [(asked angle, same, points), ...]."""
+
+    def __init__(self, turns, name, mode):
+        super().__init__(None, None, 5, mode)
+        self.name = name
+        self._saved = [(int(round(a)), points) for a, _, points in turns]
+
+    def _run(self):
+        self.slices = self._saved
+        self.version += 1
 
 
 class SavedScan(Scan):

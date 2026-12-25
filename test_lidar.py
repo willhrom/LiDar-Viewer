@@ -5,6 +5,7 @@ from cloud import build_cloud
 from lidar import DemoLidar, parse_nodes
 import numpy as np
 
+import clean
 import cloud
 import engine
 import merge
@@ -248,6 +249,50 @@ class ObjectTest(unittest.TestCase):
             self.assertEqual(app.export("npz")[0], "object.npz")
             with self.assertRaises(engine.UserError):
                 app.room()
+        finally:
+            app.close()
+
+
+class CleanTest(unittest.TestCase):
+    def test_removes_strays_and_flattens_walls(self):
+        rng = np.random.default_rng(2)
+        c = build_cloud([(t, DemoLidar._vertical_slice(t)) for t in range(0, 180)])
+        c = c + rng.normal(0, 0.012, c.shape)
+        strays = np.column_stack((rng.uniform(3.6, 9, 300), rng.uniform(-6, 6, 300),
+                                  rng.uniform(-1, 1, 300)))
+        made = room.build(c)
+        out = clean.clean([(np.concatenate((c, strays)), (0.0, 0.0))], made)
+        self.assertLess(out[:, 0].max(), 3.4)
+        self.assertGreater(len(out), 8000)
+
+        def fuzz(p):
+            wall = p[(p[:, 0] < -2.85) & (np.abs(p[:, 1]) < 1.7) & (np.abs(p[:, 2]) < 1)]
+            return wall[:, 0].std()
+        self.assertLess(fuzz(out), 0.4 * fuzz(c))
+
+
+class ServoTest(unittest.TestCase):
+    def test_finds_up_and_how_far_a_weak_servo_turned(self):
+        # Asked for 0 to 179 degrees, but it only reached 85 percent of each. The lidar's
+        # zero mark points sideways, and a table hides everything below it.
+        slices = []
+        for asked in range(180):
+            points = [((a - 90) % 360, 40 if 100 < a < 260 else d)
+                      for a, d in DemoLidar._vertical_slice(asked * 0.85)]
+            slices.append((float(asked), float(asked), points))
+        app = engine.Engine(remember=False)
+        try:
+            app.open_file(cloud.recording_bytes(slices, "servo"), "servo.npz")
+            while app.busy:
+                time.sleep(0.02)
+            self.assertIn("instead of 180", app.note)
+            self.assertAlmostEqual(app.adjust["roll"], 90, delta=1)
+            c = app.own_cloud()
+            self.assertAlmostEqual(np.percentile(c[:, 2], 99), 1.4, delta=0.05)
+            self.assertAlmostEqual(app.scan.slices[-1][0] - app.scan.slices[0][0], 152, delta=6)
+            self.assertEqual(app.export("npz")[1][:2], b"PK")
+            app.set_adjust({"reverse": True})
+            self.assertAlmostEqual(abs(app.own_cloud() - c * [-1, 1, 1]).max(), 0)
         finally:
             app.close()
 

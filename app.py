@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import page
 from engine import DEMO, Engine, UserError
 
-VERSION = "4.2"
+VERSION = "4.4"
 BIGGEST_UPLOAD = 200_000_000
 
 
@@ -99,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/events":
             self.events()
         elif path == "/points":
-            self.answer(engine.points)
+            self.answer(lambda: engine.points("clean" in self.query))
         elif path == "/room":
             self.answer(engine.room)
         elif path == "/walk":
@@ -111,7 +111,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/notes":
             self.answer(lambda: engine.notes)
         elif path == "/export":
-            self.answer(lambda: engine.export(self.query["type"]))
+            self.answer(lambda: engine.export(self.query["type"], "clean" in self.query))
         else:
             self.reply(404, b"{}")
 

@@ -12,15 +12,17 @@ import urllib.request
 
 import numpy as np
 
+import clean
 import cloud
 import compare
 import merge
 import plan
 import report
 import room
+import settle
 import thing
 from lidar import DemoLidar, Lidar, available_ports
-from turntable import SERVO, SPIN, STEP, SavedScan, Scan
+from turntable import SERVO, SPIN, STEP, SavedScan, SavedSteps, Scan
 from walk import Walker
 
 DEMO = "demo"
@@ -210,7 +212,7 @@ class Engine:
     def disconnect(self):
         with self.lock:
             source, self.source = self.source, None
-            if self.busy and not isinstance(self.scan, SavedScan):
+            if self.busy and not isinstance(self.scan, (SavedScan, SavedSteps)):
                 self.scan.cancel(wait=True)
             if self.walk and self.walk.source:
                 self.walk.finish()
@@ -268,10 +270,9 @@ class Engine:
             self.notes = {"marks": [], "items": []}
         self.flat = self.thing = None
         self.pose, self.fits = HERE, []
-        if scan.mode == SPIN:
-            self.adjust.update(roll=0.0, offset=0.0)
+        self.adjust.update(roll=0.0, offset=0.0)
         self.scan, self.seen, self.finished = scan, 0, False
-        self.say(f"Opening {scan.name}" if isinstance(scan, SavedScan) else "")
+        self.say(f"Opening {scan.name}" if isinstance(scan, (SavedScan, SavedSteps)) else "")
         self.version += 1
         scan.start()
 
@@ -324,6 +325,7 @@ class Engine:
                     self.version += 1
                 return
             state = scan.state
+            straight = self._settle(scan) if scan.mode != SPIN and state != "error" else None
             if scan.roll is not None:
                 self.adjust.update(roll=round(scan.roll, 1), offset=round(scan.axis_mm))
             self.version += 1
@@ -340,6 +342,11 @@ class Engine:
                 if scan.uneven:
                     text += " The speed changed a lot, so the shape may be off."
                     warn = True
+            elif straight and scan.mode == SERVO and straight["sweep"] < 0.94 \
+                    and max(a for a, _ in scan.asked) > 170:
+                text = (f"Scan finished. Your servo turned about {straight['turned']:.0f}° "
+                        "instead of 180°, so a slice of the room is missing on two sides. To "
+                        "fill it in, turn the whole stand a quarter turn and add another scan.")
             if self.placed:
                 self.say("Lining it up with your other scans")
                 text, warn = self._fit()
@@ -422,6 +429,7 @@ class Engine:
             own = self.own_cloud()
             if len(own):
                 entries.append((own, self.pose, self.scan.recording))
+            steps, kind = self._newest_recording()
             flat, notes, item = self.flat, self.notes, self.thing
         if not entries and not flat and not item:
             raise UserError("There's no map to save yet.")
@@ -433,6 +441,8 @@ class Engine:
             arrays[f"cloud{k}"] = c.astype(np.float32)
             if record:
                 arrays[f"record{k}"] = np.frombuffer(cloud.recording_bytes(record), np.uint8)
+        if kind in (STEP, SERVO) and steps:
+            arrays["steps"] = np.frombuffer(cloud.recording_bytes(steps, kind), np.uint8)
         if flat:
             arrays["path"] = np.asarray(flat["path"], np.float32)
             for k, (c, _) in enumerate(flat["scans"]):
@@ -607,15 +617,33 @@ class Engine:
             raise UserError("Couldn't reach the phone alert service.") from None
         return {"sent": True}
 
+    def _settle(self, scan):
+        """Straighten a stepped scan: up, the servo's real travel, and level."""
+        if not scan.slices:
+            return None
+        scan.asked = list(scan.slices)
+        found = settle.settle(scan.asked, measured=scan.mode == STEP)
+        if found:
+            scan.slices, scan.side_mm = found["slices"], float(found["side"])
+            self.adjust.update(roll=round(float(found["roll"]), 1),
+                               offset=round(float(found["axis"])))
+            scan.found_roll, scan.level = self.adjust["roll"], None
+            scan.level = settle.level(self.own_cloud())
+        return found
+
     # Map ------------------------------------------------------------------
     def own_cloud(self):
         """The newest scan by itself, with the lidar at the origin."""
         if not self.scan:
             return np.empty((0, 3))
         a = self.adjust
-        return cloud.build_cloud(
+        points = cloud.build_cloud(
             list(self.scan.slices), roll=a["roll"], offset_mm=a["offset"],
-            min_mm=a["near"] * 10, reverse=a["reverse"], side_mm=self.scan.side_mm)
+            min_mm=a["near"] * 10, side_mm=self.scan.side_mm)
+        # The leveling belongs to the tilt that was found, not to one set by hand.
+        if getattr(self.scan, "level", None) is not None and a["roll"] == self.scan.found_roll:
+            points = points @ self.scan.level.T
+        return points * [-1, 1, 1] if a["reverse"] else points
 
     def _fit(self):
         own = self.own_cloud()
@@ -723,7 +751,8 @@ class Engine:
                 self._idle()
                 self.walk = Walk(turns=turns)
                 return
-            scan = SavedScan(turns, name)
+            scan = SavedSteps(turns, name, kind) if kind in (STEP, SERVO) \
+                else SavedScan(turns, name)
             if self.busy:
                 self.queue.append(scan)
             else:
@@ -737,7 +766,7 @@ class Engine:
             if scan and not self.finished:
                 shown = {"mode": scan.mode, "state": scan.state, "count": len(scan.slices),
                          "total": len(scan.angles), "target": scan.target,
-                         "pace": scan.pace, "saved": isinstance(scan, SavedScan),
+                         "pace": scan.pace, "saved": isinstance(scan, (SavedScan, SavedSteps)),
                          "elapsed": round(time.monotonic() - scan.started, 1)
                          if scan.state == "recording" else 0}
             has_scan = bool(scan and scan.slices)
@@ -772,6 +801,8 @@ class Engine:
             return self.flat["turns"], "walk"
         if self.scan and self.scan.recording:
             return self.scan.recording, "spin"
+        if self.scan and getattr(self.scan, "asked", None):
+            return [(float(a), float(a), p) for a, p in self.scan.asked], self.scan.mode
         return (self.placed[-1][3] if self.placed else []), "spin"
 
     def live(self):
@@ -783,9 +814,24 @@ class Engine:
         return s.turns, np.column_stack((a[:, 0] % 360 * 64, np.minimum(a[:, 1], 65535))) \
             .astype("<u2").tobytes()
 
-    def points(self):
+    def clean_points(self):
+        """The map's dots, tidied up. Needs 3D room scans."""
+        if self.flat or self.thing:
+            raise UserError("Clean dots need a 3D room scan.")
+        scans = self.scans()
+        if not scans:
+            raise UserError("Finish a scan first.")
+        try:
+            made = self.room()
+        except UserError:
+            made = None                  # still worth cleaning without walls to go by
+        return clean.clean(scans, made)
+
+    def points(self, tidy=False):
         """The map as bytes: scan count, each scan's size and position, then xyz."""
         scans = self.scans()
+        if tidy and scans:
+            scans = [(self.clean_points(), scans[0][1])]
         head = struct.pack("<I", len(scans))
         for c, (x, y) in scans:
             head += struct.pack("<Iff", len(c), x, y)
@@ -845,14 +891,14 @@ class Engine:
         self._save_settings()
         return "room-report.pdf", data
 
-    def export(self, kind):
+    def export(self, kind, tidy=False):
         """Return (file name, bytes)."""
         if kind == "npz":
             turns, what = self._newest_recording()
             if not turns:
-                raise UserError("There's no recording to save. Raw data comes from spin scans "
-                                "and walks.")
-            return f"{'recording' if what == 'spin' else what}.npz", \
+                raise UserError("There's no recording to save. Finish a scan "
+                                "first.")
+            return f"{what if what in ('walk', 'object') else 'recording'}.npz", \
                 cloud.recording_bytes(turns, what)
         if kind == "project":
             return "my-place.c1map", self.project()
@@ -878,6 +924,10 @@ class Engine:
             scans = self.scans()
             if not scans:
                 raise UserError("Finish a scan first.")
+            if tidy:
+                points = self.clean_points()
+                return "scan-clean.ply", cloud.ply_bytes(points,
+                                                         cloud.height_colors(points[:, 2]))
             points = np.concatenate([c for c, _ in scans])
             return "scan.ply", cloud.ply_bytes(points, cloud.height_colors(points[:, 2]))
         raise UserError("Unknown file type.")

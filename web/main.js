@@ -5,7 +5,7 @@ import * as session from "./session.js";
 import * as walking from "./walkmap.js";
 import { $, app, ask, download, press, send, small, toast, withKey } from "./util.js";
 
-let view = "live", known = -1, loading = false, scansShown = 0, step = null, tickSound = null, wasLive = false, wasWalking = false, remembered = false, wasTurning = false, wasKind = "";
+let view = "live", known = -1, loading = false, scansShown = 0, step = null, tickSound = null, wasLive = false, wasWalking = false, remembered = false, tidy = false, wasTurning = false, wasKind = "";
 const button = (id, work) => $(id).onclick = work;
 
 function options(select, list, keep) {
@@ -98,14 +98,15 @@ async function load(s) {
   const version = s.map, now = s.flat + "" + s.object, more = s.scans !== scansShown || now !== wasKind || s.object; wasKind = now;
   try {
     let item = null; if (s.object) item = await (await ask("/object")).arrayBuffer();
-    map.setKind(item && { width: 0 }); map.setPoints(await (await ask("/points")).arrayBuffer(), more);
+    map.setKind(item && { width: 0 }); map.setPoints(await (await ask(tidy && !s.object && !s.flat && !s.scan ? "/points?clean=1" : "/points")).arrayBuffer(), more);
     if (!s.scan) {
       let room = null; if (s.scans && !item) try { room = await (await ask("/room")).json(); } catch { /* too little to build a room from yet */ }
       if (item) { map.setObject(item); map.setLook("solid"); } else { map.setRoom(room); if (!room) map.setLook("points"); } document.querySelectorAll("[data-look=solid],[data-look=both]").forEach(b => b.disabled = !room && !item);
       map.setNotes(await (await ask("/notes")).json());
       if (item) { $("top").value = 1000; $("bottom").value = 0; map.clip(); } else if (more && s.scans) map.hideCeiling(); scansShown = s.scans; $("paint").options[3].hidden = true; if ($("paint").value === "change") $("paint").value = "height"; map.setPaint();
     }
-    known = version;
+    known = version; if (tidy && document.querySelector("[data-look=points]").ariaPressed === "true") press($("look"), "look", s.object || s.flat ? "points" : "clean");
+    document.querySelector("[data-look=clean]").disabled = s.object || s.flat;
   } catch (e) { toast(e.message); known = version; }
   loading = false; map.wake(); if (app.state.map !== known) load(app.state);
 }
@@ -120,11 +121,15 @@ function start(adding) {
 }
 document.querySelectorAll("#units button").forEach(b => b.onclick = () => send("/units", { units: b.dataset.units }));
 document.querySelectorAll("#views button").forEach(b => b.onclick = () => setView(b.dataset.view));
-document.querySelectorAll("#look button").forEach(b => b.onclick = () => map.setLook(b.dataset.look));
+
+document.querySelectorAll("#look button").forEach(b => b.onclick = () => {
+  const want = b.dataset.look === "clean", swap = want !== tidy && (want || b.dataset.look !== "solid"); if (swap) { tidy = want; known = -1; if ($("size").value === (tidy ? "5" : "7")) { $("size").value = tidy ? 7 : 5; map.setPaint(); } }
+  map.setLook(want ? "points" : b.dataset.look); press($("look"), "look", b.dataset.look); if (swap) load(app.state);
+});
 document.querySelectorAll("#cameras button").forEach(b => b.onclick = () => { map.setCamera(b.dataset.camera); b.blur(); });
 document.querySelectorAll("#measures [data-measure]").forEach(b => b.onclick = () => { if (map.hasMap()) map.setTool(b.dataset.measure); b.blur(); });
 const save = async what => {
-  try { const r = await ask("/export?type=" + what); download(await r.blob(), r.headers.get("Content-Disposition").match(/"(.+)"/)[1]); } catch (e) { toast(e.message); }
+  try { const r = await ask("/export?type=" + what + (what === "ply" && tidy && !app.state.object && !app.state.flat ? "&clean=1" : "")); download(await r.blob(), r.headers.get("Content-Disposition").match(/"(.+)"/)[1]); } catch (e) { toast(e.message); }
 };
 document.querySelectorAll("[data-save]").forEach(b => b.onclick = () => save(b.dataset.save)); $("failed").onclick = () => save("npz");
 button("connect", () => app.state.source ? send("/disconnect") : send("/connect", { port: $("port").value }));

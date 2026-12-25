@@ -49,7 +49,8 @@ everything in one file, with your measurements and planned furniture. The newest
 automatically: **Open the last map** brings it back after a restart.
 
 **Tools**: orbit, plan view or walk through it. Measure distance, height, angle and area. Hide the
-ceiling or floor with the sliders. **Points**, **Solid** and **Both** change how the room is drawn.
+ceiling or floor with the sliders. **Points** shows every reading. **Clean** drops
+stray dots, flattens surfaces and evens out the spacing. **Solid** draws walls and furniture.
 
 **Furniture planner**: place real-size furniture, drag it around, and see whether it fits.
 **R** turns it and **Delete** removes it.
@@ -126,6 +127,10 @@ Leave enough slack in the lidar's cable for half a turn.
 
 **Scanning**: connect the lidar, open **3D map**, pick the Arduino's port and click
 **Start scan**. Keep hands and cables clear, because the servo can jump when it first moves.
+
+Which way is up, and how far the servo really turned, are worked out from the room itself. Small
+servos often stop short of 180 degrees, which leaves a wedge of the room missing. To fill it in,
+turn the whole stand a quarter turn and use **Add another**.
 
 ## Run or change it
 
