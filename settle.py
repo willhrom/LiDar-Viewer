@@ -102,11 +102,59 @@ def level(points):
     return np.eye(3) + K + K @ K / (1 + normal[2])
 
 
+def line_up(slices):
+    """Sort the slices of several passes by angle, after matching each pass to the first.
+
+    A servo doesn't start every pass from exactly the same place, and the stand can get
+    bumped in between, so the later passes are slid until they agree with the first.
+    Returns the slices as [(angle, points), ...] and how far each pass was slid.
+    """
+    starts = [0] + [k for k in range(1, len(slices)) if slices[k][0] < slices[k - 1][0]] \
+        + [len(slices)]
+    angle = np.array([a for a, _ in slices], float)
+    moved = []
+    if len(starts) > 2:
+        look, seen = spin._profiles([(0, 0, points) for _, points in slices])
+        first = slice(0, starts[1])
+        n = starts[1]
+        for low, high in zip(starts[1:-1], starts[2:]):
+            mine, slid = np.arange(low, high), 0.0
+            if n > 11 and len(mine) > 5:
+                slides = np.arange(-12, 12.01, 0.25)
+                costs = np.full(len(slides), np.nan)
+                for c, by in enumerate(slides):
+                    place = np.interp(angle[mine] + by, angle[first], np.arange(n))
+                    inside = (place > 0) & (place < n - 1)
+                    k = place[inside].astype(int)
+                    f = (place[inside] - k)[:, None]
+                    both = (seen[k] * seen[k + 1] * seen[mine[inside]]) > 0
+                    if both.sum() >= 500:
+                        gap = np.abs(look[k] * (1 - f) + look[k + 1] * f - look[mine[inside]])
+                        costs[c] = np.minimum(gap[both], 0.3).mean()
+                # Slices compare better on top of one another than halfway between. That
+                # repeats with every step, so averaging over one step takes it out.
+                wide = max(1, int(round((angle[1] - angle[0]) / 0.25)))
+                even = np.convolve(costs, np.ones(wide) / wide, "valid")
+                middle = np.convolve(slides, np.ones(wide) / wide, "valid")
+                if np.isfinite(even).all():
+                    c = int(even.argmin())
+                    near = slice(max(0, c - 6), c + 7)
+                    bend, tilt, _ = np.polyfit(middle[near] - middle[c], even[near], 2)
+                    if 0 < c < len(even) - 1 and bend > 0:
+                        by = middle[c] + np.clip(-tilt / bend / 2, -1, 1)
+                        slid = float(by)
+            angle[mine] += slid
+            moved.append(slid)
+    order = np.argsort(angle, kind="stable")
+    return [(float(angle[k]), slices[k][1]) for k in order], moved
+
+
 def settle(slices, measured=False):
     """slices: [(asked angle, points), ...]. measured: the angles came from marks.
 
     Returns a dict with the new slices and everything needed to show them upright.
     """
+    slices, moved = line_up(slices)
     data = _spread(slices)
     asked = np.array([a for a, _ in slices], float)
     if len(slices) < 12 or len(data) < 3000:
@@ -118,4 +166,4 @@ def settle(slices, measured=False):
     degrees, axis, side = spin.straighten(turns, times, asked * sweep, roll)
     return {"slices": [(float(d), points) for d, (_, points) in zip(degrees, slices)],
             "roll": roll, "sweep": sweep, "turned": float(degrees[-1] - degrees[0]), "axis": axis,
-            "side": side}
+            "side": side, "moved": moved}

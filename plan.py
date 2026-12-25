@@ -47,14 +47,8 @@ def draw(room, units, items=()):
                    'stroke-linecap="square"/>')
     for o in room["openings"]:
         a, b, c, d = o["line"]
-        if o["kind"] == "window":
-            out.append(f'<path d="M{at(a, b)} L{at(c, d)}" stroke="#fbfcfb" stroke-width="5"/>'
-                       f'<path d="M{at(a, b)} L{at(c, d)}" stroke="{INK}" stroke-width="1.5"/>')
-        elif o["kind"] == "door":
-            size = math.hypot(c - a, d - b)
-            leaf = a - (d - b), b + (c - a)          # the door, standing open
-            out.append(f'<path d="M{at(a, b)} L{at(*leaf)} A{size * k:.1f} {size * k:.1f} 0 0 1 '
-                       f'{at(c, d)}" fill="none" stroke="{INK}" stroke-width="1.5"/>')
+        out.append(f'<path d="M{at(a, b)} L{at(c, d)}" stroke="#fbfcfb" stroke-width="5"/>'
+                   f'<path d="M{at(a, b)} L{at(c, d)}" stroke="{INK}" stroke-width="1.5"/>')
     for x, y, w, d, turn, name in items:
         px, py = at(x, y).split(",")
         out.append(f'<g transform="translate({px} {py}) rotate({-turn:.1f})"><rect '
@@ -112,7 +106,7 @@ def dxf(room, units, items=()):
         put((0, "TEXT"), (8, layer), (10, float(x)), (20, float(y)), (30, 0.0), (40, height),
             (1, words), (50, float(turn)))
 
-    layers = (("WALLS", 7), ("DOORS", 3), ("WINDOWS", 5), ("FURNITURE", 8), ("PLANNED", 30),
+    layers = (("WALLS", 7), ("WINDOWS", 5), ("FURNITURE", 8), ("PLANNED", 30),
               ("DIMENSIONS", 6))
     put((0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1009"), (0, "ENDSEC"),
         (0, "SECTION"), (2, "TABLES"), (0, "TABLE"), (2, "LAYER"), (70, len(layers)))
@@ -128,7 +122,7 @@ def dxf(room, units, items=()):
         turn = turn - 180 if turn > 90.1 else turn + 180 if turn <= -89.9 else turn
         text("DIMENSIONS", (a + c) / 2, (b + d) / 2, length_text(size, units), turn)
     for o in room["openings"]:
-        line("WINDOWS" if o["kind"] == "window" else "DOORS", *o["line"])
+        line("WINDOWS", *o["line"])
     cells = {(round(x / 0.1 - 0.5), round(y / 0.1 - 0.5)) for x, y, _ in room["things"]}
     for i, j in cells:                               # only the outer edges
         for di, dj, ends in ((-1, 0, (0, 0, 0, 1)), (1, 0, (1, 0, 1, 1)),

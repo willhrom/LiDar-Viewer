@@ -5,7 +5,7 @@ import struct
 import numpy as np
 
 CELL = 0.05
-SPAN = 24.0      # metres covered by the grid, centered on the lidar
+SPAN = 64.0      # metres covered by the grid, centered on the lidar
 THICK = 0.10     # wall thickness
 TALL = 0.40      # anything that ends lower than this below the ceiling is furniture
 WALL, FLOOR, THINGS = (0.93, 0.91, 0.87), (0.62, 0.48, 0.35), (0.33, 0.47, 0.62)
@@ -60,9 +60,15 @@ def _runs(along, weak, is_open, gap=0.35, bridge=2.8):
     return runs
 
 
-def find_walls(scans, ceiling):
-    """Return walls as [(x1, y1, x2, y2), ...]."""
-    x, y, cover, top = _grid(np.concatenate([c for c, _ in scans]), ceiling)
+def find_walls(scans, ceiling, strict=False, solid=None):
+    """Return walls as [(x1, y1, x2, y2), ...].
+
+    strict: the map has been squared up, so a wall that is only a little off square is
+really square, and a diagonal one has to be long and solid to count.
+    solid: the points to draw walls from, if not simply all of the scans.
+    """
+    every = np.concatenate([c for c, _ in scans]) if solid is None else solid
+    x, y, cover, top = _grid(every, ceiling)
     cells = [(*_grid(c, ceiling)[:2], *origin) for c, origin in scans]
     tall = top > ceiling - TALL
     strong = tall & (cover >= 3)
@@ -70,7 +76,11 @@ def find_walls(scans, ceiling):
         raise RoomError("Couldn't find any walls in this scan.")
     px, py, weight = x[strong], y[strong], np.minimum(cover[strong], 7).astype(float)
     wx, wy = x[tall], y[tall]
-    angles = np.radians(np.arange(0, 180, 3))
+    angles = np.arange(0, 180, 3)
+    if strict:
+        off = np.minimum(angles % 90, 90 - angles % 90)
+        angles = angles[(off == 0) | (off >= 18)]
+    angles = np.radians(angles)
     walls = []
 
     def seen_through(c, s, line):
@@ -121,6 +131,11 @@ def find_walls(scans, ceiling):
                                         seen_through(c, s, line)):
                     inside = on & (along >= start) & (along <= end)
                     score = weight[inside].sum() * (2.0 if square else 1.0)
+                    if strict and not square:
+                        filled = len(np.unique((along[inside] / 0.1).astype(int)))
+                        if end - start < 1.1 or filled < 0.75 * (end - start) / 0.1:
+                            continue
+                        score *= 0.6
                     if end - start >= (0.4 if square else 0.8) \
                             and (best is None or score > best[0]) \
                             and (square or not repeats(q, line, start, end)):
@@ -231,7 +246,7 @@ def find_things(cloud, origin, walls, ceiling, floor, size=0.10):
             and not hidden((i + 0.5) * size - SPAN / 2, (j + 0.5) * size - SPAN / 2)]
 
 
-def floor_outline(cloud, origin, walls, ceiling):
+def floor_outline(cloud, origin, walls, ceiling, steady=False):
     """How far the floor reaches from one lidar, as a list of corners."""
     cloud = cloud - [*origin, 0]
     walls = walls - np.tile(origin, 2)
@@ -260,6 +275,15 @@ def floor_outline(cloud, origin, walls, ceiling):
             real = [min(hits)]
         far = max(real) if real else min(seen, min(hits, default=seen))
         outline.append((b, far, bool(real)))
+    if len(outline) > 30 and steady:
+        # Looking out through a window or a door ajar makes a thin spike. Leave it out:
+        # another spot along the walk will have seen that place properly, if it matters.
+        far = np.array([f for _, f, _ in outline])
+        ring = np.stack([np.roll(far, k) for k in range(-2, 3)])
+        low = ring.min(axis=0)
+        open_ = np.stack([np.roll(low, k) for k in range(-2, 3)]).max(axis=0)
+        outline = [(b, min(f, o + 0.4), wall and f <= o + 0.4)
+                   for (b, f, wall), o in zip(outline, open_)]
     # Where no wall was seen, only trust the reach if there's no wall nearby either.
     sure = np.array([b for b, _, wall in outline if wall] or [0.0])
     return [(origin[0] + far * np.cos(np.radians(b)), origin[1] + far * np.sin(np.radians(b)))
@@ -290,15 +314,173 @@ def build(scans):
             spot = round(x, 2), round(y, 2)
             things[spot] = max(top, things.get(spot, top))
     return {"walls": walls, "things": [(x, y, top) for (x, y), top in things.items()],
-            "openings": find_openings(scans, walls, floor, ceiling), "flat": False,
+            "openings": find_windows(scans, walls, floor, ceiling), "flat": False,
             "outlines": [(tuple(o), floor_outline(c, o, lines, ceiling)) for c, o in scans],
             "floor": floor, "ceiling": ceiling}
 
 
-def build_flat(scans, height=2.44, level=1.0):
+def _spread(grid, steps, inside=None):
+    """Grow a grid by whole cells, up, down and sideways, without leaving inside."""
+    for _ in range(steps):
+        grown = grid.copy()
+        grown[1:] |= grid[:-1]
+        grown[:-1] |= grid[1:]
+        grown[:, 1:] |= grid[:, :-1]
+        grown[:, :-1] |= grid[:, 1:]
+        grid = grown if inside is None else grown & (inside | grid)
+    return grid
+
+
+def _flood(start, inside):
+    """Everything in inside that can be reached from start."""
+    grid, count = start & inside, 0
+    while grid.sum() != count:
+        count = grid.sum()
+        grid = _spread(grid, 8, inside) & inside
+    return grid
+
+
+def broken_walls(cells, walls, path, reach=2.4):
+    """Outside walls that are mostly window: short solid pieces in a row, with gaps.
+
+    The lidar sees straight out between the pieces, so nothing looks like a wall by
+    itself. A row counts only if nobody walked through it or anywhere beyond it, and no
+    other wall stands just behind it.
+    """
+    found = []
+    for axis in (0, 1):                              # walls along y, then along x
+        other = 1 - axis
+        straight = [w for w in walls if abs(w[2 + axis] - w[axis]) < 0.05]
+        lines = np.arange(cells[:, axis].min(), cells[:, axis].max() + 0.05, 0.05)
+        options = []
+        for at in lines:
+            along = np.sort(cells[np.abs(cells[:, axis] - at) < 0.08, other])
+            if len(along) < 12:
+                continue
+            for run in np.split(along, np.flatnonzero(np.diff(along) > reach) + 1):
+                low, high = run[0], run[-1]
+                own = [sorted((w[other], w[2 + other])) for w in straight
+                       if abs(w[axis] - at) < 0.2]
+                bare = np.array([v for v in run if not any(a - 0.2 < v < b + 0.2
+                                                           for a, b in own)])
+                if not own or len(bare) < 10:
+                    continue
+                pieces = np.split(bare, np.flatnonzero(np.diff(bare) > 0.3) + 1)
+                pieces = [p for p in pieces if len(p) >= 3]
+                if len(pieces) < 3:
+                    continue
+                start, end = pieces[0][0], pieces[-1][-1]
+                if end - start < 2.5:
+                    continue
+                span = (path[:, other] > start - 0.3) & (path[:, other] < end + 0.3)
+                side = path[span, axis] - at
+                if span.sum() < 5 or not ((side > 0.3).all() or (side < -0.3).all()):
+                    continue
+                away = -np.sign(side[0])
+                behind = [w for w in walls if
+                          0.3 < away * ((w[axis] + w[2 + axis]) / 2 - at) < 4
+                          and min(w[other], w[2 + other]) < end - 0.5
+                          and max(w[other], w[2 + other]) > start + 0.5]
+                if behind:
+                    continue
+                options.append((sum(len(p) for p in pieces), at, start, end, own))
+        options.sort(key=lambda o: -o[0])
+        kept = []
+        for score, at, start, end, own in options:
+            if any(abs(at - k[0]) < 0.6 and start < k[2] and end > k[1] for k in kept):
+                continue
+            kept.append((at, start, end))
+            # Carry on from the solid wall it is in line with, and up to a corner.
+            for a, b in own:
+                if 0 < start - b < reach:
+                    start = b
+                if 0 < a - end < reach:
+                    end = a
+            for w in walls:
+                if abs(w[2 + other] - w[other]) < 0.05 and min(
+                        abs(w[axis] - at), abs(w[2 + axis] - at)) < 0.4:
+                    if abs(w[other] - end) < 1.0:
+                        end = w[other]
+                    if abs(w[other] - start) < 1.0:
+                        start = w[other]
+            near = min((w[axis] for w in straight if abs(w[axis] - at) < 0.2),
+                       key=lambda v: abs(v - at))
+            # Only the parts that the solid walls leave open.
+            for a, b in sorted(own) + [(end, end)]:
+                if min(a, end) - start > 0.1:
+                    stop = min(a, end)
+                    found.append((near, start, near, stop) if axis == 0
+                                 else (start, near, stop, near))
+                start = max(start, b)
+    return [tuple(float(v) for v in w) for w in found]
+
+
+def walked_floor(open_floor, walls, path, least=3, size=0.1):
+    """The floor of a walk: where beams passed, as far as the walls, without the leaks.
+
+    open_floor: rows of (x, y, turns that saw it). Returns (grid, x and y of its corner).
+    """
+    low = np.floor(open_floor[:, :2].min(axis=0) / size - 5) * size
+    shape = np.ceil((open_floor[:, :2].max(axis=0) - low) / size + 5).astype(int)
+    free = np.zeros(shape, bool)
+    ij = np.floor((open_floor[open_floor[:, 2] >= least, :2] - low) / size).astype(int)
+    free[ij[:, 0], ij[:, 1]] = True
+    x, y = np.meshgrid(*(low[k] + (np.arange(shape[k]) + 0.5) * size for k in (0, 1)),
+                       indexing="ij")
+    wall = np.zeros(shape, bool)
+    for x1, y1, x2, y2 in walls:
+        dx, dy = x2 - x1, y2 - y1
+        t = np.clip(((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy), 0, 1)
+        wall |= np.hypot(x - x1 - t * dx, y - y1 - t * dy) < 0.075
+    steps = np.zeros(shape, bool)
+    ij = np.clip(np.floor((path - low) / size).astype(int), 0, shape - 1)
+    steps[ij[:, 0], ij[:, 1]] = True
+    steps = _spread(steps, 3, ~wall)
+    free = (free | steps) & ~wall
+    # Light that only got out through a gap makes thin strips. Take those away.
+    wide = ~_spread(~free, 4)
+    free = (_spread(wide, 5, free) & free) | steps
+    free = _flood(steps, free)
+    # Furniture leaves small holes, and beams stop a little short of the walls.
+    edge = np.zeros(shape, bool)
+    edge[[0, -1]] = edge[:, [0, -1]] = True
+    left = ~free & ~wall
+    left &= ~_flood(edge, left)
+    while left.any():
+        one = np.zeros(shape, bool)
+        one[tuple(np.argwhere(left)[0])] = True
+        one = _flood(one, left)
+        if one.sum() * size * size < 1.5:
+            free |= one
+        left &= ~one
+    return _spread(free, 4, ~wall) | (wall & _spread(free, 1)), low
+
+
+def _tiles(grid, low, size=0.1):
+    """A grid as a few rectangles: [(middle, four corners), ...]."""
+    done, live = [], {}
+    for i in range(grid.shape[0] + 1):
+        row = grid[i] if i < grid.shape[0] else np.zeros(grid.shape[1], bool)
+        ends = np.flatnonzero(np.diff(np.concatenate(([0], row.astype(int), [0]))))
+        runs = {(int(a), int(b)) for a, b in zip(ends[::2], ends[1::2])}
+        for run in [r for r in live if r not in runs]:
+            done.append((live.pop(run), i, *run))
+        for run in runs:
+            live.setdefault(run, i)
+    out = []
+    for i0, i1, j0, j1 in done:
+        a, b, c, d = (float(v) for v in (low[0] + i0 * size, low[1] + j0 * size,
+                                         low[0] + i1 * size, low[1] + j1 * size))
+        out.append((((a + c) / 2, (b + d) / 2), [(a, b), (c, b), (c, d), (a, d)]))
+    return out
+
+
+def build_flat(scans, height=2.44, level=1.0, cells=None, open_floor=None, path=None):
     """Build a room from a walk map, which has no heights.
 
     The walls get a usual ceiling height. level is how high the lidar was carried.
+    cells: the finished map as points, which is cleaner than the scans themselves.
+    open_floor, path: where beams passed (x, y, times seen), and where the lidar went.
     """
     low, high = -level, height - level
     layers = np.arange(high - 1.9, high - 0.2, 0.2)
@@ -306,27 +488,159 @@ def build_flat(scans, height=2.44, level=1.0):
              np.asarray(o, float)) for c, o in scans if len(c)]
     if sum(len(c) for c, _ in tall) < 5000:
         raise RoomError("There isn't enough of a map yet. Walk a little further.")
-    walls = find_walls(tall, high)
+    if cells is None:
+        points = np.concatenate([c for c, _ in scans])
+        walls, enough = find_walls(tall, high), 3
+    else:
+        # Every beam still counts for the floor, but only the map draws walls.
+        points, enough = cells, 1
+        solid = np.column_stack((np.tile(cells, (len(layers), 1)), np.repeat(layers, len(cells))))
+        walls = find_walls(tall, high, strict=True, solid=solid)
+    traced = cells is not None and open_floor is not None and len(open_floor) > 100
+    if traced:
+        walls = _corners(walls, path)
+        extra = broken_walls(cells, walls, path)
+        ground, corner = walked_floor(open_floor, walls + extra, path)
+        extra = [w for w in (_trimmed(w, ground, corner) for w in extra) if w]
+        walls = _in_line([w for w in walls if _beside(w, ground, corner).mean() > 0.3] + extra)
+        walls = _corners(walls, path)
+        ground, corner = walked_floor(open_floor, walls, path)
+        if not walls:
+            raise RoomError("Couldn't find any walls. Walk through the rooms again.")
     lines = np.array(walls)
-    points = np.concatenate([c for c, _ in scans])
-    cells, count = np.unique(np.floor(points / 0.1).astype(int), axis=0, return_counts=True)
-    spots = (cells + 0.5) * 0.1
-    keep = count >= 3
+    boxes, count = np.unique(np.floor(points / 0.1).astype(int), axis=0, return_counts=True)
+    spots = (boxes + 0.5) * 0.1
+    keep = count >= enough
     for x1, y1, x2, y2 in lines:
         dx, dy = x2 - x1, y2 - y1
         t = np.clip(((spots[:, 0] - x1) * dx + (spots[:, 1] - y1) * dy) / (dx * dx + dy * dy), 0, 1)
-        keep &= np.hypot(spots[:, 0] - x1 - t * dx, spots[:, 1] - y1 - t * dy) > 0.18
-    return {"walls": walls, "things": [(float(x), float(y), 0.0) for x, y in spots[keep]],
-            "openings": find_openings(tall, walls, low, high, windows=False), "flat": True,
-            "outlines": [(tuple(o), floor_outline(c, o, lines, high)) for c, o in tall],
-            "floor": low, "ceiling": high}
+        keep &= np.hypot(spots[:, 0] - x1 - t * dx, spots[:, 1] - y1 - t * dy) > (0.27 if traced else 0.18)
+    outlines = _tiles(ground, corner) if traced else [
+        (tuple(o), floor_outline(c, o, lines, high, steady=cells is not None))
+        for c, o in tall]
+    spots, boxes = spots[keep], boxes[keep]
+    if cells is not None and len(spots):
+        spots = spots[_real_things(boxes, spots, outlines)]
+    return {"walls": walls, "things": [(float(x), float(y), 0.0) for x, y in spots],
+            "openings": [], "flat": True,
+            "outlines": outlines, "floor": low, "ceiling": high}
 
 
-def find_openings(scans, walls, floor, ceiling, windows=True):
-    """Find doorways and windows.
+def _corners(walls, path, reach=0.85):
+    """Meet at the corner where the ends of two walls nearly touch.
+
+    Both have to end there, and nobody may have walked by: it could be a doorway.
+    """
+    walls = [list(w) for w in walls]
+    for i, w in enumerate(walls):
+        for v in walls[i + 1:]:
+            across = [0 if abs(u[2] - u[0]) > abs(u[3] - u[1]) else 1 for u in (w, v)]
+            if across[0] == across[1] or any(min(abs(u[2] - u[0]), abs(u[3] - u[1])) > 0.05
+                                             for u in (w, v)):
+                continue
+            flat, up = (w, v) if across[0] == 0 else (v, w)
+            x, y = (up[0] + up[2]) / 2, (flat[1] + flat[3]) / 2
+            e = min((0, 2), key=lambda k: abs(flat[k] - x))
+            f = min((1, 3), key=lambda k: abs(up[k] - y))
+            if abs(flat[e] - x) < reach and abs(up[f] - y) < reach \
+                    and np.hypot(*(path - (x, y)).T).min() > 1.2:
+                pick = min if (e == 0) == (flat[0] < flat[2]) else max
+                flat[e] = x if abs(flat[e] - x) < 0.3 else pick(flat[e], x)
+                pick = min if (f == 1) == (up[1] < up[3]) else max
+                up[f] = y if abs(up[f] - y) < 0.3 else pick(up[f], y)
+    return [tuple(float(v) for v in w) for w in walls]
+
+
+def _in_line(walls):
+    """Join pieces that carry on from one another in the same line."""
+    done = []
+    for w in walls:
+        w = list(w)
+        again = True
+        while again:
+            again = False
+            for v in done:
+                for k in (0, 1):
+                    if abs(w[k] - w[k + 2]) < 0.05 and abs(v[k] - v[k + 2]) < 0.05 \
+                            and abs(w[k] - v[k]) < 0.12:
+                        a, b = sorted((w[1 - k], w[3 - k])), sorted((v[1 - k], v[3 - k]))
+                        if a[0] < b[1] + 0.12 and b[0] < a[1] + 0.12:
+                            line = v[k] if b[1] - b[0] > a[1] - a[0] else w[k]
+                            w[k] = w[k + 2] = line
+                            w[1 - k], w[3 - k] = min(a[0], b[0]), max(a[1], b[1])
+                            again = True
+                            break
+                if again:
+                    done.remove(v)
+                    break
+        done.append(w)
+    return [tuple(w) for w in done]
+
+
+def _beside(wall, ground, corner, size=0.1):
+    """Which of 19 spots along a wall have floor next to them. None: it's far outside."""
+    a, b = np.array(wall[:2]), np.array(wall[2:])
+    way = (b - a) / np.hypot(*(b - a))
+    spots = a + (b - a) * np.linspace(0.05, 0.95, 19)[:, None]
+    touched = np.zeros(19, bool)
+    for off in (-0.25, 0.25):
+        ij = np.floor((spots + off * np.array([-way[1], way[0]]) - corner) / size).astype(int)
+        ok = ((ij >= 0) & (ij < ground.shape)).all(axis=1)
+        touched[ok] |= ground[ij[ok, 0], ij[ok, 1]]
+    return touched
+
+
+def _trimmed(wall, ground, corner):
+    """The part of a wall that has floor along it, or None."""
+    on = np.flatnonzero(_beside(wall, ground, corner))
+    if len(on) < 2:
+        return None
+    a, b = np.array(wall[:2]), np.array(wall[2:])
+    f0 = 0 if on[0] == 0 else 0.05 * (on[0] + 1)
+    f1 = 1 if on[-1] == 18 else 0.05 * (on[-1] + 1)
+    return tuple(float(v) for v in (*(a + (b - a) * f0), *(a + (b - a) * f1)))
+
+
+def _real_things(boxes, spots, outlines, least=5):
+    """Which 10 cm boxes belong to furniture: in a clump, and standing on floor we saw."""
+    inside = np.zeros(len(spots), bool)
+    x, y = spots.T
+    for _, edge in outlines:
+        hit = np.zeros(len(spots), bool)
+        for (x1, y1), (x2, y2) in zip(edge, edge[1:] + edge[:1]):
+            rows = (y1 > y) != (y2 > y)
+            if rows.any():
+                hit[rows] ^= x[rows] < x1 + (y[rows] - y1) * (x2 - x1) / (y2 - y1)
+        inside |= hit
+    # Furniture often stands just past where the floor was seen to end.
+    lookup = {tuple(b): k for k, b in enumerate(boxes.tolist())}
+    group = np.full(len(boxes), -1)
+    sizes, floors = [], []
+    for start in range(len(boxes)):
+        if group[start] >= 0:
+            continue
+        group[start], stack, size, seen = len(sizes), [start], 0, 0
+        while stack:
+            k = stack.pop()
+            size, seen = size + 1, seen + inside[k]
+            i, j = boxes[k]
+            for a in (-1, 0, 1):
+                for b in (-1, 0, 1):
+                    m = lookup.get((i + a, j + b))
+                    if m is not None and group[m] < 0:
+                        group[m] = len(sizes)
+                        stack.append(m)
+        sizes.append(size)
+        floors.append(seen / size)
+    return (np.array(sizes)[group] >= least) & (np.array(floors)[group] > 0.3)
+
+
+def find_windows(scans, walls, floor, ceiling):
+    """Find windows.
 
     Returns [{"kind", "line": (x1, y1, x2, y2), "low", "high", "wall"}, ...], where wall
-    is the index of the wall a window is in, or None for a gap between walls.
+    is the index of the wall it is in. Doors aren't guessed at: a gap in the walls just stays
+    open, because furniture and unseen corners leave gaps that look the same as doorways.
     """
     found = []
     clouds = [(c[(c[:, 2] > floor + 0.25) & (c[:, 2] < ceiling - 0.2)], o) for c, o in scans]
@@ -350,58 +664,6 @@ def find_openings(scans, walls, floor, ceiling, windows=True):
             inside = (at > 0) & (at < size)
             out.append(np.column_stack((at[inside], c[ok, 2][inside] * share[inside])))
         return np.concatenate(out) if out else np.empty((0, 2))
-
-    # Doorways: a gap in the line of a wall, up to the next wall, that beams went through.
-    def touches(p, skip):
-        """Whether a wall's end meets another wall, so that it can't be a door jamb."""
-        for k, (x1, y1, x2, y2) in enumerate(walls):
-            if k != skip:
-                e = np.array([x2 - x1, y2 - y1])
-                t = np.clip((p - (x1, y1)) @ e / (e @ e), 0, 1)
-                if np.hypot(*(p - (x1, y1) - t * e)) < 0.18:
-                    return True
-        return False
-
-    seen = set()
-    for i, w in enumerate(walls):
-        a, b = np.array(w[:2]), np.array(w[2:])
-        for end, way in ((a, a - b), (b, b - a)):
-            if touches(end, i):
-                continue
-            way = way / np.hypot(*way)
-            best = None
-            for j, v in enumerate(walls):
-                if i == j:
-                    continue
-                c, d = np.array(v[:2]), np.array(v[2:])
-                e = d - c
-                det = way[0] * e[1] - way[1] * e[0]
-                if abs(det) < 0.2 * np.hypot(*e):      # the same line, carrying on
-                    for corner in (c, d):
-                        gap = (corner - end) @ way
-                        side = abs((corner - end) @ (-way[1], way[0]))
-                        if gap > 0.5 and side < 0.2 and (best is None or gap < best[0]):
-                            best = gap, corner
-                else:                                  # a wall across the way
-                    gap = ((c[0] - end[0]) * e[1] - (c[1] - end[1]) * e[0]) / det
-                    part = ((c[0] - end[0]) * way[1] - (c[1] - end[1]) * way[0]) / det
-                    if gap > 0.05 and -0.05 <= part <= 1.05 and (best is None or gap < best[0]):
-                        best = gap, end + way * gap
-            if best is None or not 0.55 <= best[0] <= 2.6:
-                continue
-            middle = tuple(np.round((end + best[1]) / 2 / 0.25).astype(int))
-            if any(abs(m[0] - middle[0]) <= 1 and abs(m[1] - middle[1]) <= 1 for m in seen):
-                continue
-            beams = crossing(end, best[1])
-            spread = len(np.unique((beams[:, 0] / 0.1).astype(int))) * 0.1
-            if len(beams) > 25 and spread > 0.5 * best[0]:
-                seen.add(middle)
-                found.append({"kind": "door" if best[0] <= 1.25 else "opening",
-                              "line": tuple(float(v) for v in (*end, *best[1])),
-                              "low": floor, "high": min(floor + 2.05, ceiling - 0.05),
-                              "wall": None})
-    if not windows:
-        return found
 
     # Windows: a patch of wall with wall above and below, but beams passing through it.
     cloud = np.concatenate([c for c, _ in scans])
@@ -468,9 +730,6 @@ def wall_boxes(room):
             piece(start, start + size, o["high"], high)
             at = start + size
         piece(at, length + THICK / 2, low, high)
-    for o in room["openings"]:                       # the wall above a doorway
-        if o["wall"] is None and o["kind"] == "door":
-            boxes.append((*o["line"], o["high"], high))
     return [tuple(float(v) for v in b) for b in boxes]
 
 
@@ -507,15 +766,19 @@ def meshes(room, column=0.05):
 
 def floor_area(room, size=0.05):
     """Square metres of floor inside the outlines, counting overlaps once."""
-    seen = np.zeros((int(SPAN * 2 / size),) * 2, bool)
-    centers = (np.arange(len(seen)) + 0.5) * size - SPAN
-    for _, edge in room["outlines"]:
-        inside = np.zeros_like(seen)
-        for (x1, y1), (x2, y2) in zip(edge, edge[1:] + edge[:1]):
-            rows = (y1 > centers) != (y2 > centers)
+    edges = [np.array(edge) for _, edge in room["outlines"]]
+    low = np.min([e.min(axis=0) for e in edges], axis=0) - size
+    high = np.max([e.max(axis=0) for e in edges], axis=0) + size
+    shape = np.ceil((high - low) / size).astype(int)
+    seen = np.zeros(shape, bool)
+    xs, ys = (low[k] + (np.arange(shape[k]) + 0.5) * size for k in (0, 1))
+    for edge in edges:
+        inside = np.zeros(shape, bool)
+        for (x1, y1), (x2, y2) in zip(edge, np.roll(edge, -1, axis=0)):
+            rows = (y1 > ys) != (y2 > ys)
             if rows.any():
-                cross = x1 + (centers[rows] - y1) * (x2 - x1) / (y2 - y1)
-                inside[rows] ^= centers[None, :] < cross[:, None]
+                cross = x1 + (ys[rows] - y1) * (x2 - x1) / (y2 - y1)
+                inside[:, rows] ^= xs[:, None] < cross
         seen |= inside
     return float(seen.sum() * size * size)
 

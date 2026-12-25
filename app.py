@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import page
 from engine import DEMO, Engine, UserError
 
-VERSION = "4.4"
+VERSION = "4.6"
 BIGGEST_UPLOAD = 200_000_000
 
 
@@ -139,7 +139,9 @@ class Handler(BaseHTTPRequestHandler):
             "/connect": lambda q: engine.connect(str(q["port"])),
             "/disconnect": lambda q: engine.disconnect(),
             "/start": lambda q: engine.start(q["mode"], q.get("step", 3),
-                                             bool(q.get("adding")), q.get("table")),
+                                             bool(q.get("adding")), q.get("table"),
+                                             q.get("passes", 1)),
+            "/fill": lambda q: engine.fill(),
             "/capture": lambda q: engine.capture(), "/redo": lambda q: engine.redo(),
             "/stop": lambda q: engine.stop(), "/next": lambda q: engine.next_fit(),
             "/remove": lambda q: engine.remove_last(), "/adjust": engine.set_adjust,

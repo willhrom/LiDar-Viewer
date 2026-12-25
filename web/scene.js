@@ -90,9 +90,9 @@ export function setRoom(r) {
   const wall = make("#e9e6dc");
   for (const [x1, y1, x2, y2, low, top] of r.boxes) {
     const m = new THREE.Mesh(new THREE.BoxGeometry(Math.hypot(x2 - x1, y2 - y1), 0.1, 1), wall);
-    m.position.set((x1 + x2) / 2, (y1 + y2) / 2, 0); m.userData = { low, top, header: r.openings.some(o => o.kind === "door" && o.line[0] === x1 && o.line[1] === y1) }; m.rotation.z = Math.atan2(y2 - y1, x2 - x1); m.castShadow = m.receiveShadow = true; solid.add(m);
+    m.position.set((x1 + x2) / 2, (y1 + y2) / 2, 0); m.userData = { low, top }; m.rotation.z = Math.atan2(y2 - y1, x2 - x1); m.castShadow = m.receiveShadow = true; solid.add(m);
   }
-  for (const o of r.openings) if (o.kind === "window") {
+  for (const o of r.openings) {
     const [x1, y1, x2, y2] = o.line, m = new THREE.Mesh(new THREE.PlaneGeometry(Math.hypot(x2 - x1, y2 - y1), o.high - o.low), make("#8fd0e6", { transparent: true, opacity: 0.35, roughness: 0.1 }));
     m.position.set((x1 + x2) / 2, (y1 + y2) / 2, (o.low + o.high) / 2); m.rotation.set(Math.PI / 2, 0, 0); m.rotateY(Math.atan2(y2 - y1, x2 - x1)); solid.add(m);
   }
@@ -248,10 +248,6 @@ function drawMarks() {
     const size = Math.hypot(x2 - x1, y2 - y1), z = Math.min(room.ceiling, planes[0].constant), a = toScreen(new V(x1, y1, z), w, h), b = toScreen(new V(x2, y2, z), w, h);
     if (size > 0.6 && ok(a) && ok(b) && Math.hypot(a[0] - b[0], a[1] - b[1]) > 60) { c.globalAlpha = 0.92; const t = long(size); c.font = "600 14px Barlow"; tag(c, t, (a[0] + b[0]) / 2 - c.measureText(t).width / 2, (a[1] + b[1]) / 2, "#f2d693"); c.globalAlpha = 1; }
   }
-  if (room && look !== "points" && mode === "plan") for (const o of room.openings) if (o.kind === "door") {
-    const [x1, y1, x2, y2] = o.line, z = room.floor, size = Math.hypot(x2 - x1, y2 - y1), a0 = Math.atan2(y2 - y1, x2 - x1); c.strokeStyle = "#f7f2e4"; c.lineWidth = 1.5; c.beginPath();
-    const p = toScreen(new V(x1, y1, z), w, h); c.moveTo(p[0], p[1]); for (let k = 12; k >= 0; k--) { const q = toScreen(new V(x1 + Math.cos(a0 + k * Math.PI / 24) * size, y1 + Math.sin(a0 + k * Math.PI / 24) * size, z), w, h); c.lineTo(q[0], q[1]); } c.stroke();
-  }
   if (room?.path && mode !== "walk") { c.strokeStyle = "#ff7db4aa"; c.lineWidth = 2; c.beginPath(); for (const p of room.path) { const s = toScreen(new V(p[0], p[1], 0), w, h); if (ok(s)) c.lineTo(s[0], s[1]); } c.stroke(); }
   for (const g of clumps) { const s = toScreen(new V(g.at[0], g.at[1], g.at[5]), w, h); if (ok(s)) tag(c, g.text, s[0] - 20, s[1] - 14, g.color); }
   if (!room?.path && !thing) places.forEach((p, i) => { const s = toScreen(new V(p[0], p[1], 0), w, h); if (!ok(s) || mode === "walk") return; c.strokeStyle = "#f7f2e4"; c.lineWidth = 2; c.beginPath(); c.arc(s[0], s[1], 7, 0, 7); c.moveTo(s[0] - 11, s[1]); c.lineTo(s[0] + 11, s[1]); c.moveTo(s[0], s[1] - 11); c.lineTo(s[0], s[1] + 11); c.stroke(); });
@@ -271,14 +267,14 @@ export function facts() {
   if (!points) return readout([]);
   const items = [["Points", points.geometry.attributes.position.count.toLocaleString()]];
   if (thing) items.push(["Width", short(thing.width)], ["Depth", short(thing.depth)], ["Height", short(thing.height)], ["Volume", app.units === "m" ? (thing.volume * 1000).toFixed(2) + " L" : (thing.volume / 0.0254 ** 3).toFixed(0) + " cu in"], ["Circles", thing.circles]);
-  else if (room?.flat) items.push(["Floor seen", area(room.area)], ["Doorways", room.openings.filter(o => o.kind === "door").length], ["Walls", long(room.walls.reduce((s, w) => s + Math.hypot(w[2] - w[0], w[3] - w[1]), 0))]);
+  else if (room?.flat) items.push(["Floor seen", area(room.area)], ["Walls", long(room.walls.reduce((s, w) => s + Math.hypot(w[2] - w[0], w[3] - w[1]), 0))]);
   else if (room) items.push(["Floor seen", area(room.area)], ["Ceiling height, estimated", long(room.ceiling - room.floor)], ["Volume", volume(room.area * (room.ceiling - room.floor))], ["Walls", long(room.walls.reduce((s, w) => s + Math.hypot(w[2] - w[0], w[3] - w[1]), 0))]);
   readout(items);
 }
 function render() {
   const showPoints = look !== "solid" || !room && !thing; if (points) points.visible = showPoints; solid.visible = look !== "points";
   sun.castShadow = mode !== "plan";
-  for (const m of solid.children) if (m.userData.top !== undefined) m.visible = m.userData.shown && !(m.userData.header && mode === "plan");
+  for (const m of solid.children) if (m.userData.top !== undefined) m.visible = m.userData.shown;
   renderer.setRenderTarget(target); renderer.render(scene, camera); renderer.setRenderTarget(null);
   finish.uniforms.near.value = camera.near; finish.uniforms.far.value = camera.far; finish.uniforms.flat_.value = camera === above ? 1 : 0; finish.uniforms.strength.value = showPoints ? 1 : 0.3;
   renderer.render(last, flatCamera);

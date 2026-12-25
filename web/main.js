@@ -33,7 +33,7 @@ function apply() {
   $("link").classList.toggle("warn", !!s.sourceError);
 
   const kind = $("mode").value, look = s.watching; $("failed").hidden = !s.failed || !!look; $("objectHelp").hidden = kind !== "object" || !!look; $("stepRow").hidden = kind === "spin" || kind === "object"; $("tableRow").hidden = $("mode").value !== "servo";
-  for (const id of ["mode", "step", "table"]) $(id).disabled = !!scan || !!look;
+  $("fill").hidden = !s.canFill || !!look || !!s.walk; for (const id of ["mode", "step", "table", "passes"]) $(id).disabled = !!scan || !!look;
   $("scan").textContent = !scan ? "Start scan" : scan.state === "recording" ? "Finish" : scan.state === "working" ? "Working" : "Stop";
   $("scan").disabled = scan ? scan.state === "working" || scan.saved : !on;
   const w = s.walk; if (w) { $("scan").disabled = true; walking.load(w); if (!wasWalking) { walking.reset(); if (w.state === "walking") setTimeout(() => setView("walk")); } } if (wasWalking && !w && s.flat) setTimeout(() => { setView("map"); map.setLook("solid"); map.setCamera("plan"); }); wasWalking = !!w;
@@ -117,7 +117,7 @@ async function showChanges() {
 }
 function start(adding) {
   if (!adding && (app.state.scans > 1 || app.state.flat || app.state.object) && !confirm("Start a new map? This clears the one you have. Save it first to keep it.")) return;
-  send("/start", { mode: $("mode").value, step: +$("step").value, table: $("table").value || null, adding });
+  send("/start", { mode: $("mode").value, step: +$("step").value, table: $("table").value || null, passes: +$("passes").value, adding });
 }
 document.querySelectorAll("#units button").forEach(b => b.onclick = () => send("/units", { units: b.dataset.units }));
 document.querySelectorAll("#views button").forEach(b => b.onclick = () => setView(b.dataset.view));
@@ -133,7 +133,7 @@ const save = async what => {
 };
 document.querySelectorAll("[data-save]").forEach(b => b.onclick = () => save(b.dataset.save)); $("failed").onclick = () => save("npz");
 button("connect", () => app.state.source ? send("/disconnect") : send("/connect", { port: $("port").value }));
-button("refresh", () => send("/refresh")); button("next", () => send("/next")); button("remove", () => send("/remove")); button("redo", () => send("/redo"));
+button("refresh", () => send("/refresh")); button("fill", () => send("/fill")); button("next", () => send("/next")); button("remove", () => send("/remove")); button("redo", () => send("/redo"));
 button("capture", e => { e.target.blur(); send(app.state.watching ? "/stop" : "/capture"); }); button("clear", () => map.clearMarks()); button("picture", () => map.picture());
 button("scan", e => { e.target.blur(); app.state.scan || app.state.watching ? send("/stop") : start(false); }); button("add", e => { e.target.blur(); start(true); });
 button("walkGo", e => { e.target.blur(); if (app.state.walk) return send("/walked"); if (app.state.scans && !confirm("Start a new map by walking? This clears the one you have. Save it first to keep it.")) return; send("/walk"); });

@@ -97,9 +97,11 @@
         <select id="step"><option value="1">1° steps, 180 slices</option><option value="2">2° steps, 90 slices</option>
           <option value="3" selected>3° steps, 60 slices</option><option value="5">5° steps, 36 slices</option>
           <option value="10">10° steps, 18 slices</option></select></div>
-      <div id="tableRow"><label for="table">Arduino</label><select id="table"></select></div>
+      <div id="tableRow"><label for="table">Arduino</label><select id="table"></select>
+        <label for="passes">Passes</label><select id="passes"><option value="1">One pass</option><option value="2">Two passes, half a step apart</option></select></div>
       <div class="row"><button id="scan" class="main">Start scan</button><button id="add">Add another</button></div>
       <p id="note" role="status"></p>
+      <button id="fill" hidden>Fill in between the slices</button>
       <button id="failed" hidden>Save these readings</button>
       <div class="row"><button id="next">Try next fit</button><button id="remove">Remove last</button></div>
       <button id="open">Open map or recordings</button><input type="file" id="files" accept=".c1map,.npz" multiple hidden>

@@ -41,7 +41,7 @@ class Turntable:
         return False
 
     def turn_to(self, degrees):
-        if not self._ask(f"A {degrees:.1f}", "OK", 12) and not self.stop.is_set():
+        if not self._ask(f"A {degrees:.2f}", "OK", 12) and not self.stop.is_set():
             raise LidarError("The turntable stopped answering. Check the Arduino's USB "
                              "cable, and power the servo from its own 5 V supply.")
 
@@ -66,7 +66,9 @@ class Scan:
     HAND_SETTLE = 0.5   # longer, because pressing the key can shake the desk
     HAND_TURNS = 3      # lidar turns to combine in each hand-turned slice
 
-    def __init__(self, source, port, step, mode=SERVO):
+    def __init__(self, source, port, step, mode=SERVO, passes=1, earlier=None):
+        """passes: how many times a servo goes across. Each pass stops in between the
+        stops of the ones before. earlier: a finished servo scan to carry on from."""
         self.source, self.port = source, port   # port None: demo, or by hand
         self.mode = mode
         self.roll = None       # found by a spin scan: turns the floor level
@@ -79,11 +81,26 @@ class Scan:
         self.target = 0        # the angle to turn to next, when by hand
         self.version = 0       # goes up whenever slices changes
         self._commands = queue.SimpleQueue()
-        self.angles = list(range(0, 180, step))
-        self.slices = []
+        self.step = step
+        done = earlier.passes if earlier else 0
+        self.passes = min(done + passes, len(self.offsets(step))) if mode == SERVO else 1
+        self.angles = [a + extra for extra in self.offsets(step)[done:self.passes]
+                       for a in range(0, 180, step)]
+        self.earlier = list(earlier.asked) if earlier else []
+        self.slices = list(self.earlier)
         self.state, self.message = "starting", ""
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._guarded, daemon=True)
+
+    @staticmethod
+    def offsets(step):
+        """Where each pass starts. Closer than half a degree, a servo can't tell."""
+        return [part * step for part in (0, 0.5, 0.25, 0.75)[:4 if step > 1 else 2]]
+
+    @property
+    def can_fill(self):
+        return (self.mode == SERVO and self.state == "done" and self.source is not None
+                and self.passes < len(self.offsets(self.step)))
 
     def start(self):
         self._thread.start()
@@ -214,12 +231,19 @@ class Scan:
         table = (Turntable(self.port, self._stop) if self.port
                  else DemoTurntable(self.source))
         try:
+            before = 999
             for angle in self.angles:
                 if self._stop.is_set():
                     return
+                if angle < before:
+                    # Every pass goes the same way, so the servo's slack is the same too.
+                    # Going back is a long move, and small servos lag behind.
+                    table.turn_to(0)
+                    if self._stop.wait(1.0):
+                        return
                 table.turn_to(angle)
-                # The first move can be a long one, and small servos lag behind.
-                if self._stop.wait(1.0 if angle == self.angles[0] else self.SETTLE):
+                before = angle
+                if self._stop.wait(self.SETTLE):
                     return
                 self.state = "scanning"
                 points = self._fresh_turn()
@@ -253,7 +277,7 @@ class SavedSteps(Scan):
     def __init__(self, turns, name, mode):
         super().__init__(None, None, 5, mode)
         self.name = name
-        self._saved = [(int(round(a)), points) for a, _, points in turns]
+        self._saved = [(round(a, 2), points) for a, _, points in turns]
 
     def _run(self):
         self.slices = self._saved

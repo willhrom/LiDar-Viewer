@@ -11,9 +11,11 @@ import engine
 import merge
 import report
 import room
+import settle
 import home
 import spin
 import thing
+import turntable
 import walk
 from turntable import STEP, Scan
 
@@ -159,7 +161,7 @@ class EngineTest(unittest.TestCase):
 
 
 class WalkTest(unittest.TestCase):
-    def test_walk_makes_a_map_with_doorways(self):
+    def test_walk_makes_a_square_map_with_gaps_for_doorways(self):
         rng = np.random.default_rng(1)
         walker, t = walk.Walker(), 0.0
         while t < home.SECONDS:
@@ -167,12 +169,33 @@ class WalkTest(unittest.TestCase):
             t += 0.1
         self.assertGreater(walker.loops, 0)
         walker.finish()
-        r = room.build_flat(walker.scans())
-        widths = [np.hypot(o["line"][2] - o["line"][0], o["line"][3] - o["line"][1])
-                  for o in r["openings"]]
-        self.assertGreaterEqual(sum(abs(w - 0.9) < 0.1 for w in widths), 5)
+        path = np.array(walker.path)[:, :2]
+        r = room.build_flat(walker.scans(), cells=walker.walls(),
+                            open_floor=walker.open_floor(), path=path)
         long = max(np.hypot(w[2] - w[0], w[3] - w[1]) for w in r["walls"])
-        self.assertLess(long, 11.3)
+        self.assertLess(long, 11.3)          # a wall doesn't run on across the gaps
+        for x1, y1, x2, y2 in r["walls"]:
+            self.assertLess(min(abs(x2 - x1), abs(y2 - y1)), 0.05)
+        self.assertEqual(r["openings"], [])     # and no doors are guessed
+
+    def test_light_through_a_wall_of_windows_is_not_floor(self):
+        # A 5 x 6 m room. Its right side is posts at x = 5 with open gaps, and the lidar
+        # saw a fan of strips through them. Below the posts that wall is solid.
+        walls = [(0, 0, 5, 0), (5, 0, 5, 1.5), (0, 6, 5, 6), (0, 0, 0, 6)]
+        posts = [np.column_stack((np.full(6, 5.0), y + np.arange(6) * 0.05))
+                 for y in (0.0, 0.3, 0.6, 0.9, 1.2, 2.4, 3.6, 4.8, 5.7)]
+        path = np.column_stack((np.full(40, 2.0), np.linspace(1, 5, 40)))
+        found = room.broken_walls(np.concatenate(posts), walls, path)
+        self.assertEqual(len(found), 1)
+        np.testing.assert_allclose(found[0], (5, 1.5, 5, 6), atol=0.15)
+        x, y = np.meshgrid(np.arange(0.05, 9, 0.1), np.arange(0.05, 6, 0.1), indexing="ij")
+        seen = (x < 4.9) | (np.abs(y - 3) % 0.9 < 0.4)
+        opened = np.column_stack((x[seen], y[seen], np.full(seen.sum(), 9)))
+        grid, _ = room.walked_floor(opened, walls + found, path)
+        self.assertAlmostEqual(grid.sum() * 0.01, 30, delta=1.5)
+        # Someone walked out between the posts, so it isn't a wall.
+        out = np.concatenate((path, np.column_stack((np.linspace(2, 7, 40), np.full(40, 3.0)))))
+        self.assertEqual(room.broken_walls(np.concatenate(posts), walls, out), [])
 
     def test_finds_a_window(self):
         slices = []
@@ -294,6 +317,46 @@ class ServoTest(unittest.TestCase):
             app.set_adjust({"reverse": True})
             self.assertAlmostEqual(abs(app.own_cloud() - c * [-1, 1, 1]).max(), 0)
         finally:
+            app.close()
+
+
+class SecondPassTest(unittest.TestCase):
+    def test_two_passes_are_lined_up_and_interleaved(self):
+        # The second pass stops in between, and started 1.5 degrees off.
+        def turn(angles, off):
+            return [(a, DemoLidar._vertical_slice(a + off)) for a in angles]
+        one = turn(range(0, 180, 3), 0)
+        both, moved = settle.line_up(one + turn(np.arange(1.5, 180, 3), 1.5))
+        self.assertAlmostEqual(moved[0], 1.5, delta=0.3)
+        self.assertEqual(len(both), 120)
+        self.assertTrue((np.diff([a for a, _ in both]) >= 0).all())
+        self.assertEqual(settle.line_up(one), ([(float(a), p) for a, p in one], []))
+
+    def test_filling_in_keeps_the_map(self):
+        app = engine.Engine(remember=False)
+        turntable.Scan.SETTLE, was = 0.0, turntable.Scan.SETTLE
+        try:
+            app.connect(engine.DEMO)
+            time.sleep(0.5)
+
+            def wait():
+                end = time.monotonic() + 60
+                while app.busy and time.monotonic() < end:
+                    time.sleep(0.02)
+            app.start("servo", 10)
+            wait()
+            few = len(app.own_cloud())
+            self.assertTrue(app.state()["canFill"])
+            app.fill()
+            wait()
+            self.assertAlmostEqual(len(app.own_cloud()) / few, 2, delta=0.1)
+            self.assertEqual([a for a, _ in app.scan.asked],
+                             [*range(0, 180, 10), *range(5, 180, 10)])
+            self.assertEqual(app.state()["scans"], 1)
+            saved = cloud.load_recording(app.export("npz")[1])[0]
+            self.assertEqual(saved[18][0], 5)
+        finally:
+            turntable.Scan.SETTLE = was
             app.close()
 
 

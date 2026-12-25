@@ -235,7 +235,7 @@ class Engine:
     def say(self, text, warn=False):
         self.note, self.warn = text, warn
 
-    def start(self, mode, step=3, adding=False, table=None):
+    def start(self, mode, step=3, adding=False, table=None, passes=1):
         with self.lock:
             if self.busy:
                 raise UserError("A scan is already running.")
@@ -247,7 +247,8 @@ class Engine:
                 self.failed_object = None
                 self.watching = ObjectScan(source)
                 return
-            if mode not in (SPIN, STEP, SERVO) or step not in (1, 2, 3, 5, 10):
+            if mode not in (SPIN, STEP, SERVO) or step not in (1, 2, 3, 5, 10) \
+                    or passes not in (1, 2):
                 raise UserError("Pick how the lidar will turn.")
             port = None
             if mode == SERVO and not isinstance(source, DemoLidar):
@@ -256,7 +257,23 @@ class Engine:
                     raise UserError("Pick the Arduino's port. It must be a different port "
                                     "from the lidar's.")
                 port = table
-            self._begin(Scan(source, port, step, mode), adding)
+            self._begin(Scan(source, port, step, mode, passes), adding)
+
+    def fill(self):
+        """Send the servo across again, stopping in between the slices it already has."""
+        with self.lock:
+            if self.busy:
+                raise UserError("A scan is already running.")
+            old = self.scan
+            if not old or not old.can_fill or old.source is not self.source \
+                    or self.source.status != "scanning":
+                raise UserError("Finish a servo scan first, and leave the lidar where it is.")
+            scan = Scan(self.source, old.port, old.step, SERVO, earlier=old)
+            scan.side_mm, self.fits = old.side_mm, []
+            self.scan, self.seen, self.finished = scan, 0, False
+            self.say("")
+            self.version += 1
+            scan.start()
 
     def _begin(self, scan, adding):
         self.failed_object = None
@@ -325,7 +342,7 @@ class Engine:
                     self.version += 1
                 return
             state = scan.state
-            straight = self._settle(scan) if scan.mode != SPIN and state != "error" else None
+            straight = self._settle(scan) if scan.mode != SPIN else None
             if scan.roll is not None:
                 self.adjust.update(roll=round(scan.roll, 1), offset=round(scan.axis_mm))
             self.version += 1
@@ -337,6 +354,8 @@ class Engine:
             text = f"Stopped after {len(scan.slices)} slices." if scan.slices else "Stopped."
         else:
             text = "Scan finished."
+            if scan.passes > 1:
+                text = f"Scan finished, with {len(scan.slices)} slices from {scan.passes} passes."
             if scan.mode == SPIN:
                 text = f"Scan finished. One circle took {scan.circle:.0f} seconds."
                 if scan.uneven:
@@ -344,7 +363,7 @@ class Engine:
                     warn = True
             elif straight and scan.mode == SERVO and straight["sweep"] < 0.94 \
                     and max(a for a, _ in scan.asked) > 170:
-                text = (f"Scan finished. Your servo turned about {straight['turned']:.0f}° "
+                text += (f" Your servo turned about {straight['turned']:.0f}° "
                         "instead of 180°, so a slice of the room is missing on two sides. To "
                         "fill it in, turn the whole stand a quarter turn and add another scan.")
             if self.placed:
@@ -381,7 +400,9 @@ class Engine:
             return
         self.scan, self.placed, self.pose, self.fits = None, [], HERE, []
         self.notes, self.thing = {"marks": [], "items": []}, None
-        self.flat = {"scans": walker.scans(), "path": np.array(walker.path)[:, :2],
+        self.flat = {"scans": walker.scans(), "cells": walker.walls(),
+                     "open": walker.open_floor(),
+                     "path": np.array(walker.path)[:, :2],
                      "turns": walk.turns}
         self.say(f"Walk mapped. You walked for {len(walker.path) / 10:.0f} seconds"
                  + (", and the path met itself again, which makes the map more accurate."
@@ -445,6 +466,8 @@ class Engine:
             arrays["steps"] = np.frombuffer(cloud.recording_bytes(steps, kind), np.uint8)
         if flat:
             arrays["path"] = np.asarray(flat["path"], np.float32)
+            arrays["cells"] = np.asarray(flat["cells"], np.float32)
+            arrays["open"] = np.asarray(flat["open"], np.float32)
             for k, (c, _) in enumerate(flat["scans"]):
                 arrays[f"flat{k}"] = np.asarray(c, np.float32)
             if flat["turns"]:
@@ -472,6 +495,10 @@ class Engine:
                                        (float(o[0]), float(o[1])))
                                       for k, o in enumerate(meta["origins"])],
                             "path": f["path"].astype(float).reshape(-1, 2),
+                            "cells": f["cells"].astype(float).reshape(-1, 2)
+                            if "cells" in f.files else None,
+                            "open": f["open"].astype(float).reshape(-1, 3)
+                            if "open" in f.files else None,
                             "turns": cloud.load_recording(f["walk"].tobytes())[0]
                             if "walk" in f.files else []}
                 notes = self._clean_notes(meta["notes"])
@@ -487,6 +514,10 @@ class Engine:
             self.flat, self.notes, self.thing = flat, notes, item
             self.version += 1
             self.say("Map opened.")
+            if flat and flat["open"] is None and flat["turns"]:
+                # Made by an older version. Draw it again from its readings.
+                self.flat = None
+                self.walk = Walk(turns=flat["turns"])
 
     def reopen(self):
         try:
@@ -765,7 +796,7 @@ class Engine:
             shown = None
             if scan and not self.finished:
                 shown = {"mode": scan.mode, "state": scan.state, "count": len(scan.slices),
-                         "total": len(scan.angles), "target": scan.target,
+                         "total": len(scan.angles) + len(scan.earlier), "target": scan.target,
                          "pace": scan.pace, "saved": isinstance(scan, (SavedScan, SavedSteps)),
                          "elapsed": round(time.monotonic() - scan.started, 1)
                          if scan.state == "recording" else 0}
@@ -786,7 +817,8 @@ class Engine:
                     "state": self.watching.state, "saved": not self.watching.source,
                     "elapsed": round(time.monotonic() - self.watching.began, 1)},
                 "canRemove": bool(has_scan or self.placed) and not self.busy,
-                "canAdjust": has_scan, "before": bool(self.before), "reopen": self.has_last,
+                "canAdjust": has_scan, "canFill": bool(scan and self.finished and scan.can_fill
+                                                          and s is scan.source), "before": bool(self.before), "reopen": self.has_last,
                 "accuracy": self._accuracy(), "phone": self.settings["phone"],
                 "report": self.settings["report"],
                 "raw": not self.busy and bool(self._newest_recording()[0])}
@@ -848,7 +880,10 @@ class Engine:
                 scans = self.scans()
                 if not scans:
                     raise room.RoomError("Finish a scan first.")
-                made = room.build_flat(self.flat["scans"]) if self.flat else room.build(scans)
+                flat = self.flat
+                made = room.build_flat(flat["scans"], cells=flat["cells"],
+                                       open_floor=flat["open"], path=flat["path"]) \
+                    if flat else room.build(scans)
                 made["area"] = room.floor_area(made)
                 made["boxes"] = room.wall_boxes(made)
                 if self.flat:

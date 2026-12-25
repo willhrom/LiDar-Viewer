@@ -63,7 +63,8 @@ you buy anything.
 **Compare**: open or scan a room and click **Keep as before**. Later, scan it again and click
 **Show changes** to see what appeared and what is gone.
 
-Doorways and windows are found automatically. Glass is hard for a lidar, so check windows by eye.
+Windows are found automatically. Glass is hard for a lidar, so check them by eye. Doors are not drawn:
+a gap in the walls is simply left open.
 
 **Save** gives you a floor plan with dimensions (.svg), a CAD
 drawing in metres (.dxf), a scaled model for 3D printing (.stl), a solid model for Blender (.glb), points
@@ -98,10 +99,16 @@ Maps a whole floor while you carry the lidar, plugged into a laptop.
 1. Hold the lidar flat and the right way up, at waist to chest height. Open **Walk** and click
    **Start walking**.
 2. Walk slowly through every room, turning gently. Finish where you started.
-3. Click **Finish**. The map opens as a floor plan with walls and doorways.
+3. Click **Finish**. The map opens as a floor plan with the walls squared up.
+   A long walk can take half a minute to draw.
 
 If it loses its place, go back to a spot it has already seen and wait a moment. A walk only
 measures at one height, so wall heights are assumed to be 8 feet.
+
+When it draws the map, it lines the walls up square and erases anything a beam later passed through:
+people, you, and the smear that shows up behind edges. The floor stops at the walls. A row of windows
+or posts in line with an outside wall is drawn as wall, unless you walked through it. A slanted wall is kept only if it is long and
+solid. Maps saved by older versions are drawn again when you open them.
 
 ## 3D room scan with an Arduino and servo
 
@@ -130,7 +137,12 @@ Leave enough slack in the lidar's cable for half a turn.
 
 Which way is up, and how far the servo really turned, are worked out from the room itself. Small
 servos often stop short of 180 degrees, which leaves a wedge of the room missing. To fill it in,
-turn the whole stand a quarter turn and use **Add another**.
+turn the whole stand a quarter turn and use **Add another**. The two scans are lined up for you.
+
+**More detail**: set **Passes** to two, or click **Fill in between the slices** when a scan is done.
+The servo goes across again and stops halfway between the slices it already has, half a degree over
+with 1° steps. Leave the lidar where it is. If it gets bumped a little, the new pass is matched to the
+first one. The Arduino sketch doesn't need to change.
 
 ## Run or change it
 

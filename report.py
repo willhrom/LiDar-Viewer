@@ -193,15 +193,8 @@ def _plan(page, room, items, units, box):
     page.put("0 J")
     for o in room["openings"]:
         a, b, c, d = o["line"]
-        if o["kind"] == "window":
-            page.pen(WHITE, max(0.8, 0.06 * k))
-            page.shape([at(a, b), at(c, d)], "S")
-        elif o["kind"] == "door":
-            size, start = math.hypot(c - a, d - b), math.atan2(d - b, c - a)
-            page.pen(INK, 0.6)
-            page.shape([at(a, b)] + [at(a + size * math.cos(start + t * math.pi / 24),
-                                        b + size * math.sin(start + t * math.pi / 24))
-                                     for t in range(12, -1, -1)], "S")
+        page.pen(WHITE, max(0.8, 0.06 * k))
+        page.shape([at(a, b), at(c, d)], "S")
     for x, y, w, d, turn, name in items:
         c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
         page.fill(WHITE)
@@ -235,14 +228,12 @@ def make(room, items, marks, units, options, picture=None):
     now = time.localtime()
     page.text(EDGE, TALL - 84, f"Room report, {time.strftime('%B', now)} {now.tm_mday}, "
               f"{now.tm_year}", 10.5, SOFT)
-    doors = sum(o["kind"] == "door" for o in room["openings"])
-    windows = sum(o["kind"] == "window" for o in room["openings"])
     facts = [("Floor seen", area_text(q["floor"], units)),
              ("Ceiling, assumed" if room["flat"] else "Ceiling, estimated",
               length_text(q["height"], units)),
-             ("Walls", str(len(q["walls"]))), ("Doorways", str(doors))]
+             ("Walls", str(len(q["walls"])))]
     if not room["flat"]:
-        facts.append(("Windows", str(windows)))
+        facts.append(("Windows", str(len(room["openings"]))))
     for k, (name, value) in enumerate(facts):
         x = EDGE + k * (WIDE - 2 * EDGE) / len(facts)
         page.text(x, TALL - 122, value, 17, bold=True)
@@ -323,12 +314,10 @@ def make(room, items, marks, units, options, picture=None):
           "Heights are assumed, because a walk measures at one height only."
           if room["flat"] else "")
     if room["openings"]:
-        words = {"door": "Doorway", "opening": "Wide opening", "window": "Window"}
-        table("Doorways and windows" if windows else "Doorways",
-              [("Type", EDGE, 0), ("Width", 240, 1)] + ([("Height", 340, 1)] if windows else []),
-              [(words[o["kind"]], length_text(math.hypot(
-                  o["line"][2] - o["line"][0], o["line"][3] - o["line"][1]), units),
-                length_text(o["high"] - o["low"], units) if o["kind"] == "window" else "")
+        table("Windows", [("Width", EDGE, 0), ("Height", 240, 1)],
+              [(length_text(math.hypot(o["line"][2] - o["line"][0],
+                                       o["line"][3] - o["line"][1]), units),
+                length_text(o["high"] - o["low"], units))
                for o in room["openings"]], "Found automatically, so check them by eye.")
     if items:
         table("Planned furniture", [("Item", EDGE, 0), ("Width", 290, 1), ("Depth", 390, 1)],
