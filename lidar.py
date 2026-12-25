@@ -7,6 +7,9 @@ import time
 import serial
 from serial.tools import list_ports
 
+import home
+import thing
+
 BAUD = 460800
 STOP, SCAN, GET_INFO = b"\xa5\x25", b"\xa5\x20", b"\xa5\x50"
 INFO_HEADER = bytes.fromhex("a55a1400000004")
@@ -57,6 +60,7 @@ class _Source:
         self.info = ""
         self.latest = []             # newest full turn: [(angle_deg, distance_mm)]
         self.turns = 0
+        self.scale, self.offset = 1.0, 0.0  # corrects distances, found by an accuracy check
         self.listener = None         # called with (start, end, points) for each turn
         self._turn_start = None
         self._stop = threading.Event()
@@ -70,6 +74,8 @@ class _Source:
         self._thread.join(2)
 
     def _publish(self, turn):
+        if self.scale != 1.0 or self.offset:
+            turn = [(a, max(0.0, d * self.scale + self.offset)) for a, d in turn]
         now, start = time.monotonic(), self._turn_start
         self._turn_start = now
         self.latest = turn
@@ -167,9 +173,20 @@ class DemoLidar(_Source):
     table_deg = None    # set during a 3D demo scan
     SPIN_SECONDS = 20   # the demo's time for one circle
     _spin_start = None
+    _walk_start = None
+
+    def walk(self, on):
+        """Pretend to be carried through a made-up home."""
+        self._walk_start = time.monotonic() if on else None
 
     def spin(self, on):
         self._spin_start = time.monotonic() if on else None
+
+    _thing_start = None
+
+    def thing(self, on):
+        """Pretend to look at a vase on a turntable."""
+        self._thing_start = time.monotonic() if on else None
 
     def _spin_deg(self, when):
         t = (when - self._spin_start) / self.SPIN_SECONDS
@@ -179,6 +196,16 @@ class DemoLidar(_Source):
         self.info = "Simulated data"
         self.status = "scanning"
         while not self._stop.wait(0.1):
+            if self._thing_start is not None:
+                now = time.monotonic() - self._thing_start
+                began = max(0.0, (self._turn_start or 0) - self._thing_start)
+                self._publish(thing.pretend(began, now, lambda t: 18.0 * t))
+                continue
+            if self._walk_start is not None:
+                now = time.monotonic() - self._walk_start
+                began = max(0.0, (self._turn_start or 0) - self._walk_start)
+                self._publish(home.turn(began, now))
+                continue
             if self._spin_start is not None:
                 now = time.monotonic()
                 self._publish(self._vertical_slice(

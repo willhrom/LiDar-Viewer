@@ -1,282 +1,287 @@
-"""C1 Viewer: a live 360-degree view for the Slamtec RPLIDAR C1."""
-import csv
-import math
+"""C1 Viewer: ranging and 3D room mapping for the Slamtec RPLIDAR C1.
+
+The window is a web page drawn by the graphics card. It is shown by Microsoft Edge
+(or another browser) as a plain app window, and served by this program to this
+computer only.
+"""
+import base64
+import json
+import os
+import secrets
+import shutil
+import subprocess
 import sys
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from lidar import DemoLidar, Lidar, available_ports
-from turntable import SPIN
-from view3d import Tab3D
+import page
+from engine import DEMO, Engine, UserError
 
-BG, PANEL, GRID = "#10161c", "#1b242d", "#2f3d4a"
-TEXT, MUTED, DOT, NEAR = "#e8eef3", "#9fb0bf", "#4fd1c5", "#ffb454"
-VERSION = "2.1"
-DEMO = "Demo (no lidar needed)"
-RANGES = (1, 2, 4, 6, 8, 12)
+VERSION = "4.2"
+BIGGEST_UPLOAD = 200_000_000
 
 
-class App:
-    def __init__(self, root):
-        self.root = root
-        self.source = None
-        self.points = []
-        self.drawn_turn = -1
-        self.dots = []
-        self.ports = {}
-        self.mouse = None
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
 
-        root.title(f"C1 Viewer {VERSION}")
-        root.configure(bg=BG)
-        ui = max(1.0, root.winfo_fpixels("1i") / 96)  # Windows display scale
-        w = min(int(1100 * ui), root.winfo_screenwidth() - 40)
-        h = min(int(860 * ui), root.winfo_screenheight() - 110)
-        root.geometry(f"{w}x{h}+20+10")
-        root.minsize(min(w, int(820 * ui)), min(h, int(660 * ui)))
-        root.protocol("WM_DELETE_WINDOW", self.quit)
+    def __init__(self, engine):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.engine = engine
+        self.key = secrets.token_urlsafe(24)
+        self.address = f"127.0.0.1:{self.server_port}"
+        self.windows = 0
+        self.last_window = None  # when the last window closed
+        self.guard = threading.Lock()
 
-        bar = tk.Frame(root, bg=PANEL, padx=12, pady=10)
-        bar.pack(fill="x")
-        tk.Label(bar, text="Port", bg=PANEL, fg=TEXT).pack(side="left")
-        self.port = ttk.Combobox(bar, state="readonly", width=38)
-        self.port.pack(side="left", padx=(6, 6))
-        self.refresh_btn = ttk.Button(bar, text="Refresh", command=self.refresh)
-        self.refresh_btn.pack(side="left")
-        self.connect_btn = ttk.Button(bar, text="Connect", command=self.toggle)
-        self.connect_btn.pack(side="left", padx=6)
+    @property
+    def url(self):
+        return f"http://{self.address}/?k={self.key}"
 
-        self.status = tk.Label(root, bg=PANEL, fg=TEXT, anchor="w", justify="left",
-                               padx=12, pady=8)
-        self.status.pack(side="bottom", fill="x")
-        self.status.bind("<Configure>", lambda e: self.status.configure(
-            wraplength=max(200, e.width - 24)))
-        ttk.Style(root).configure("TNotebook.Tab", padding=(22, 8),
-                                  font=("TkDefaultFont", 13, "bold"))
-        self.tabs = ttk.Notebook(root)
-        self.tabs.pack(fill="both", expand=True)
-        live = tk.Frame(self.tabs, bg=BG)
-        self.tabs.add(live, text="Live view")
-        self.tab3d = Tab3D(self.tabs, lambda: self.source)
-        self.tabs.add(self.tab3d, text="3D room scan")
+    def handle_error(self, request, client_address):
+        pass  # a window that closes mid-reply is normal
 
-        bar = tk.Frame(live, bg=BG, padx=12, pady=8)
-        bar.pack(fill="x")
-        self.save_btn = ttk.Button(bar, text="Save CSV", command=self.save,
-                                   state="disabled")
-        self.save_btn.pack(side="right")
-        self.range = ttk.Combobox(bar, state="readonly", width=5,
-                                  values=[f"{r} m" for r in RANGES])
-        self.range.set("6 m")
-        self.range.bind("<<ComboboxSelected>>", lambda _: self.redraw())
-        self.range.pack(side="right", padx=(6, 12))
-        tk.Label(bar, text="Range", bg=BG, fg=TEXT).pack(side="right")
 
-        self.canvas = tk.Canvas(live, bg=BG, highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", lambda _: self.redraw())
-        self.canvas.bind("<Motion>", self.on_mouse)
-        self.canvas.bind("<Leave>", self.on_leave)
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
 
-        self.refresh()
-        self.tick()
+    def log_message(self, *_):
+        pass
 
-    # Connection -----------------------------------------------------------
-    def refresh(self):
-        before = self.port.get()
-        found = available_ports()
-        self.ports = {}
-        for device, description, _ in found:
-            label = description if device in description else f"{device}  {description}"
-            self.ports[label] = device
-        names = list(self.ports) + [DEMO]
-        self.port["values"] = names
-        self.port.set(before if before in names and before != DEMO else names[0])
-        arduino = next((label for label, (_, _, kind) in zip(self.ports, found)
-                        if kind == "arduino"), None)
-        self.tab3d.set_ports(dict(self.ports), arduino)
-        if any(kind == "lidar" for _, _, kind in found):
-            self.say("Lidar adapter found. Click Connect.")
-        elif found:
-            self.say("Pick the lidar's port, then click Connect.")
-        else:
-            self.say("No serial ports found. Plug in the lidar and click Refresh. "
-                     "If it still isn't listed, install the CP210x driver.")
+    def allowed(self):
+        """Only our own window knows the key. The host check stops other websites."""
+        self.parts = urllib.parse.urlsplit(self.path)
+        self.query = dict(urllib.parse.parse_qsl(self.parts.query))
+        key = self.headers.get("X-Key") or self.query.get("k", "")
+        if self.headers.get("Host") == self.server.address \
+                and secrets.compare_digest(key.encode(), self.server.key.encode()):
+            return True
+        self.reply(403, b"This page belongs to C1 Viewer. Open it from the app.", "text/plain")
+        return False
 
-    def toggle(self):
-        if self.source:
-            self.disconnect()
-            self.say("Disconnected.")
-            return
-        name = self.port.get()
-        self.source = DemoLidar() if name == DEMO else Lidar(self.ports[name])
-        self.points, self.drawn_turn = [], -1
-        self.save_btn["state"] = "disabled"
-        self.redraw()
-        self.say("Connecting...")
-        self.connect_btn["text"] = "Disconnect"
-        self.port["state"] = self.refresh_btn["state"] = "disabled"
-        self.source.start()
+    def reply(self, status, body, kind="application/json", name=None):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if name:
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.end_headers()
+        self.wfile.write(body)
 
-    def disconnect(self):
-        self.tab3d.cancel()
-        if self.source:
-            self.source.close()
-            self.source = None
-        self.connect_btn["text"] = "Connect"
-        self.port["state"] = "readonly"
-        self.refresh_btn["state"] = "normal"
-
-    def quit(self):
-        self.disconnect()
-        self.root.destroy()
-
-    def tick(self):
-        self.tab3d.tick()
-        src = self.source
-        if src and src.status == "error":
-            message = src.message
-            self.disconnect()
-            self.say(message, error=True)
-        elif src and src.turns and src.turns != self.drawn_turn:
-            self.drawn_turn = src.turns
-            self.points = src.latest
-            self.save_btn["state"] = "normal"
-            if self.tabs.index("current") == 0:
-                self.draw_points()
-            else:
-                self.say(f"Lidar connected.   {src.info}")
-        self.root.after(50, self.tick)
-
-    # Drawing --------------------------------------------------------------
-    def view(self):
-        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
-        radius = max(10, min(w, h) / 2 - 34)
-        return w / 2, h / 2, radius, float(self.range.get().split()[0])
-
-    def redraw(self):
-        c = self.canvas
-        c.delete("all")
-        self.dots = []
-        cx, cy, radius, reach = self.view()
-        for deg in range(0, 360, 45):
-            x, y = math.sin(math.radians(deg)), -math.cos(math.radians(deg))
-            c.create_line(cx, cy, cx + x * radius, cy + y * radius, fill=GRID)
-            c.create_text(cx + x * (radius + 18), cy + y * (radius + 18),
-                          text=f"{deg}°", fill=MUTED)
-        for i in range(1, 5):
-            r = radius * i / 4
-            c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=GRID)
-            c.create_text(cx + 4, cy - r + 9, text=f"{reach * i / 4:g} m",
-                          fill=MUTED, anchor="w")
-        c.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, fill=TEXT, outline="")
-        self.near = c.create_oval(0, 0, 0, 0, outline=NEAR, width=2, state="hidden")
-        self.hover = c.create_text(12, 12, anchor="nw", fill=TEXT, text="")
-        self.draw_points()
-
-    def draw_points(self):
-        c = self.canvas
-        cx, cy, radius, reach = self.view()
-        scale = radius / (reach * 1000)
-        shown = [(a, d) for a, d in self.points if d <= reach * 1000]
-        while len(self.dots) < len(shown):
-            self.dots.append(c.create_rectangle(0, 0, 0, 0, fill=DOT, outline=""))
-        for dot, (a, d) in zip(self.dots, shown):
-            x = cx + math.sin(math.radians(a)) * d * scale
-            y = cy - math.cos(math.radians(a)) * d * scale
-            c.coords(dot, x - 1.5, y - 1.5, x + 1.5, y + 1.5)
-            c.itemconfigure(dot, state="normal")
-        for dot in self.dots[len(shown):]:
-            c.itemconfigure(dot, state="hidden")
-
-        if not self.points:
-            c.itemconfigure(self.near, state="hidden")
-            return
-        a, d = min(self.points, key=lambda p: p[1])
-        x = cx + math.sin(math.radians(a)) * d * scale
-        y = cy - math.cos(math.radians(a)) * d * scale
-        c.coords(self.near, x - 7, y - 7, x + 7, y + 7)
-        c.itemconfigure(self.near, state="normal" if d <= reach * 1000 else "hidden")
-        c.tag_raise(self.near)
-        if self.source:
-            info = f"   {self.source.info}" if self.source.info else ""
-            self.say(f"Nearest: {d / 1000:.2f} m at {a:.0f}°   "
-                     f"{len(self.points)} points{info}")
-        self.show_hover()
-
-    def on_mouse(self, event):
-        self.mouse = (event.x, event.y)
-        self.show_hover()
-
-    def on_leave(self, _):
-        self.mouse = None
-        self.show_hover()
-
-    def show_hover(self):
-        """Show the measurement in the direction the mouse is pointing."""
-        text = ""
-        if self.mouse and self.points:
-            cx, cy, _, _ = self.view()
-            deg = math.degrees(math.atan2(self.mouse[0] - cx, cy - self.mouse[1])) % 360
-            gap = lambda p: abs((p[0] - deg + 180) % 360 - 180)
-            a, d = min(self.points, key=gap)
-            text = (f"{a:.1f}°  {d / 1000:.2f} m" if gap((a, d)) < 3
-                    else f"{deg:.1f}°  no reading")
-        self.canvas.itemconfigure(self.hover, text=text)
-        self.canvas.tag_raise(self.hover)
-
-    # Other ----------------------------------------------------------------
-    def say(self, text, error=False):
-        self.status.configure(text=text, fg=NEAR if error else TEXT)
-
-    def save(self):
-        points = list(self.points)  # the scan on screen when Save was clicked
-        path = filedialog.asksaveasfilename(
-            defaultextension=".csv", initialfile="scan.csv",
-            filetypes=[("CSV file", "*.csv")])
-        if not path:
-            return
+    def answer(self, work):
         try:
-            with open(path, "w", newline="") as f:
-                out = csv.writer(f)
-                out.writerow(["angle_deg", "distance_mm"])
-                out.writerows((f"{a:.2f}", f"{d:.1f}") for a, d in points)
-        except OSError as e:
-            messagebox.showerror("C1 Viewer", f"Couldn't save the file.\n\n{e}")
+            result = work()
+        except UserError as e:
+            self.reply(409, json.dumps({"error": str(e)}).encode())
+        except (KeyError, TypeError, ValueError):
+            self.reply(400, b'{"error": "That request didn\'t make sense."}')
+        else:
+            if isinstance(result, tuple):
+                self.reply(200, result[1], "application/octet-stream", result[0])
+            else:
+                self.reply(200, result if isinstance(result, bytes)
+                           else json.dumps(result).encode())
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        engine, path = self.server.engine, self.parts.path
+        if path == "/":
+            self.reply(200, page.html().replace("{{version}}", VERSION).encode(),
+                       "text/html; charset=utf-8")
+        elif path == "/events":
+            self.events()
+        elif path == "/points":
+            self.answer(engine.points)
+        elif path == "/room":
+            self.answer(engine.room)
+        elif path == "/walk":
+            self.answer(engine.walk_points)
+        elif path == "/changes":
+            self.answer(engine.changes)
+        elif path == "/object":
+            self.answer(engine.object_bytes)
+        elif path == "/notes":
+            self.answer(lambda: engine.notes)
+        elif path == "/export":
+            self.answer(lambda: engine.export(self.query["type"]))
+        else:
+            self.reply(404, b"{}")
+
+    def do_POST(self):
+        if not self.allowed():
+            self.close_connection = True
+            return
+        size = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= size <= BIGGEST_UPLOAD:
+            self.close_connection = True
+            self.reply(413, b'{"error": "That file is too big."}')
+            return
+        data, engine = self.rfile.read(size), self.server.engine
+        if self.parts.path == "/open":
+            self.answer(lambda: engine.open_file(data, self.query.get("name", "That file")))
+            return
+        if self.parts.path == "/report":        # JSON size, JSON, then a JPEG of the view
+            def make():
+                size = int.from_bytes(data[:4], "little")
+                return engine.report(json.loads(data[4:4 + size]), data[4 + size:])
+            self.answer(make)
+            return
+        actions = {
+            "/refresh": lambda q: engine.refresh(),
+            "/connect": lambda q: engine.connect(str(q["port"])),
+            "/disconnect": lambda q: engine.disconnect(),
+            "/start": lambda q: engine.start(q["mode"], q.get("step", 3),
+                                             bool(q.get("adding")), q.get("table")),
+            "/capture": lambda q: engine.capture(), "/redo": lambda q: engine.redo(),
+            "/stop": lambda q: engine.stop(), "/next": lambda q: engine.next_fit(),
+            "/remove": lambda q: engine.remove_last(), "/adjust": engine.set_adjust,
+            "/walk": lambda q: engine.start_walk(), "/walked": lambda q: engine.finish_walk(),
+            "/reopen": lambda q: engine.reopen(), "/before": lambda q: engine.keep_before(),
+            "/notes": engine.set_notes, "/phone": lambda q: engine.set_phone(q["topic"]),
+            "/check": lambda q: engine.add_check(q["shown"], q["true"]),
+            "/uncheck": lambda q: engine.clear_checks(),
+            "/alert": lambda q: engine.alert(q["text"], bool(q.get("test"))),
+            "/units": lambda q: engine.set_units(q["units"])}
+        if self.parts.path in actions:
+            self.answer(lambda: actions[self.parts.path](json.loads(data or b"{}")))
+        else:
+            self.reply(404, b"{}")
+
+    def events(self):
+        """Stream the state and every lidar turn for as long as the window is open."""
+        server = self.server
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with server.guard:
+            server.windows += 1
+        try:
+            shown, turn, beat = None, 0, time.monotonic()
+            while not server.engine.closing.is_set():
+                state = json.dumps(server.engine.state())
+                if state != shown:
+                    shown = state
+                    self.wfile.write(f"event: state\ndata: {state}\n\n".encode())
+                number, points = server.engine.live()
+                if number and number != turn:
+                    turn = number
+                    self.wfile.write(b"event: turn\ndata: " + base64.b64encode(points) + b"\n\n")
+                if time.monotonic() - beat > 1:  # also how we notice a closed window
+                    beat = time.monotonic()
+                    self.wfile.write(b": still here\n\n")
+                self.wfile.flush()
+                time.sleep(0.03)
+        except OSError:
+            pass
+        finally:
+            with server.guard:
+                server.windows -= 1
+                server.last_window = time.monotonic()
+
+
+def open_window(url):
+    """Show the page as an app window, or in the default browser if that fails."""
+    places = [os.path.join(os.environ.get(base, ""), *path) for path in (
+        ("Microsoft", "Edge", "Application", "msedge.exe"),
+        ("Google", "Chrome", "Application", "chrome.exe"))
+        for base in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
+    found = [p for p in places if os.path.isabs(p) and os.path.isfile(p)]
+    found += [p for p in map(shutil.which, ("msedge", "google-chrome", "chromium")) if p]
+    for program in found:
+        try:
+            subprocess.Popen([program, f"--app={url}", "--window-size=1440,900"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except OSError:
+            continue
+    webbrowser.open(url)
+
+
+def selftest(server):
+    """Used by the GitHub build: scan the demo room through the real server."""
+    def ask(path, body=None):
+        request = urllib.request.Request(
+            f"http://{server.address}{path}", headers={"X-Key": server.key},
+            data=None if body is None else json.dumps(body).encode())
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            return reply.read()
+
+    try:
+        urllib.request.urlopen(f"http://{server.address}/", timeout=10)
+        return False  # it must refuse a visitor without the key
+    except urllib.error.HTTPError as e:
+        if e.code != 403:
+            return False
+    if b"C1 Viewer" not in ask("/"):
+        return False
+    ask("/connect", {"port": DEMO})
+    time.sleep(1.5)
+    ask("/start", {"mode": "spin"})
+    time.sleep(0.5)
+    ask("/capture", {})
+    end = time.monotonic() + 60
+    while server.engine.busy and time.monotonic() < end:
+        time.sleep(0.2)
+    if not (len(ask("/points")) > 100_000 and len(json.loads(ask("/room"))["walls"]) >= 4
+            and ask("/export?type=glb")[:4] == b"glTF" and b"<svg" in ask("/export?type=svg")
+            and b"EOF" in ask("/export?type=dxf") and len(ask("/export?type=stl")) > 5000
+            and ask("/export?type=project")[:2] == b"PK"):
+        return False
+    ask("/walk", {})
+    time.sleep(8)
+    ask("/walked", {})
+    while server.engine.busy and time.monotonic() < end:
+        time.sleep(0.2)
+    if not server.engine.state()["flat"]:
+        return False
+    ask("/start", {"mode": "object"})
+    time.sleep(1)
+    ask("/stop", {})
+    time.sleep(1)
+    if "too short" not in server.engine.state()["note"]:   # a second isn't enough to see
+        return False
+    return len(json.loads(ask("/room"))["walls"]) >= 3
 
 
 def main():
-    if sys.platform == "win32":
-        import ctypes
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text
-        except (AttributeError, OSError):
-            pass
-    root = tk.Tk()
-    app = App(root)
-    if "--selftest" in sys.argv:
-        # Used by the GitHub build: run both demos, then report by exit code.
-        result = []
-
-        def finish():
-            result.append(len(app.points) > 100 and len(app.tab3d.points) > 10000
-                          and app.tab3d.scan.state == "done")
-            app.quit()
-
-        def scan3d():
-            app.tabs.select(1)
-            app.tab3d.begin(app.source, None, 5, SPIN)
-            root.after(1000, app.tab3d.capture)
-            poll()
-
-        def poll():
-            root.after(200, poll if app.tab3d.busy else finish)
-
-        app.port.set(DEMO)
-        app.toggle()
-        root.after(1500, scan3d)
-        root.mainloop()
-        sys.exit(0 if result == [True] else 1)
-    root.mainloop()
+    testing = "--selftest" in sys.argv
+    engine = Engine(remember=not testing)
+    server = Server(engine)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    good = True
+    try:
+        if testing:
+            good = selftest(server)
+        else:
+            if "--no-window" in sys.argv:
+                print(server.url, flush=True)
+            else:
+                open_window(server.url)
+            began = time.monotonic()
+            while True:
+                time.sleep(0.5)
+                now = time.monotonic()
+                if server.windows:
+                    continue
+                # Allow for a reload, and for a browser that is slow to start.
+                if now - (server.last_window or began) > (6 if server.last_window else 120):
+                    break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        engine.close()
+        server.shutdown()
+    sys.exit(0 if good else 1)
 
 
 if __name__ == "__main__":

@@ -1,63 +1,111 @@
 # C1 Viewer
 
-A Windows app that shows a live 360° view from a Slamtec RPLIDAR C1. No account needed.
+A Windows app for the Slamtec RPLIDAR C1: a live range finder, and a 3D room mapper. No account needed.
 
 ## Get the app
 
 1. Open the **Actions** tab and choose the newest **Build Windows app** run.
 2. When it has a green tick, download **C1Viewer-windows** under **Artifacts**.
-3. Unzip it and run `C1Viewer.exe`.
+3. Unzip it and run `C1Viewer.exe`. It opens in a window drawn by Microsoft Edge or Chrome.
 
-To build again, push a change, or choose **Run workflow** in the Actions tab.
+The app isn't code-signed, so Windows may show a SmartScreen warning the first time. The window
+talks only to the app on your own computer. Nothing is sent to the internet unless you set up
+phone alerts.
 
-The app isn't code-signed, so Windows may show a SmartScreen warning the first time.
+If no port appears, install the CP210x driver from https://waveshare.com/wiki/RPLIDAR_C1 and look
+again. Choose **Demo room** to try the app without a lidar.
 
-## Use it
+## Range finder
 
-1. Plug in the lidar with its USB adapter. If no port appears, install the CP210x driver from
-   https://waveshare.com/wiki/RPLIDAR_C1 and click **Refresh**.
-2. Pick the port and click **Connect**.
+- **Click the chart** to hold a beam in that direction, up to three. Each shows the distance, its
+  average and spread, whether something is approaching, and the wall-to-wall distance.
+  Two beams also show the gap between the two spots they hit.
+- **Proximity alarm** beeps faster as something gets closer than the distance you set.
+- **Track movement** learns the still room, then follows whatever moves and shows its speed.
+- **Heatmap** shows where movement has happened.
+- **Zones and doorways**: drag a box to log when something enters or leaves it, or drag a line
+  across a doorway to count people going each way. The log can be saved as a .csv file.
+  People who walk close together count as one.
+- **Phone alerts** are off until you set them up. They use the free ntfy app and go through
+  ntfy.sh on the internet. Anyone who knows your topic can read them, so make it hard to guess.
+- **Session** records live readings for up to half an hour, to play back or save.
+- **Accuracy**: hold a beam on a wall, measure the same distance with a tape, and type it under the
+  beam. The app corrects every reading from then on. Use two or more different distances.
+- Scroll to zoom. **Fit** goes back to automatic zoom. **Freeze** holds the picture.
 
-- The orange ring marks the nearest object. Point the mouse in a direction to read its distance.
-- **Range** changes how far the view reaches.
-- **Save CSV** saves the current scan as angles and distances.
-- **Demo** shows simulated data, so you can try the app without a lidar.
+## 3D map
 
-## 3D room scan: spin it smoothly (easiest)
+1. Lay the lidar on its side on something that turns smoothly, like a lazy Susan, with its middle
+   over the center. Leave loose cable for a bit more than one circle.
+2. Open **3D map** and click **Start scan**. The chart should show a side view of the room.
+3. Get it turning slowly counterclockwise, press **Space**, and keep pace with the needle.
+4. Go a little past one full circle and press **Space** again.
 
-1. Fix the lidar on its side on something that spins smoothly, like a lazy Susan, with its spinning
-   face vertical and its middle over the center. Put a bit of tape on the stand and one on the table
-   so you can tell when it has gone all the way round.
-2. Leave enough loose cable for a bit more than one full circle. Unwind it between scans.
-3. Connect the lidar, open **3D room scan**, choose **Spin it smoothly by hand** and click
-   **Start scan**.
-4. Get it turning slowly counterclockwise, then press **Space**.
-5. Keep pace with the dial, about one minute per circle. Go a little past one full circle, then
-   press **Space** again.
+**Step by step** works with the marks on `angle-guide.pdf` instead of a smooth spin.
 
-The app works out how fast it was turning, and which way is up, from the scan itself. Evenness
-matters more than the exact speed: jerky turning makes walls look wavy.
+To cover more rooms, move the lidar somewhere that still sees part of the last scan and click
+**Add another**. If it lands wrong, use **Try next fit** or **Remove last**. **Save map** keeps
+everything in one file, with your measurements and planned furniture. The newest map is also kept
+automatically: **Open the last map** brings it back after a restart.
 
-## 3D room scan: step by step
+**Tools**: orbit, plan view or walk through it. Measure distance, height, angle and area. Hide the
+ceiling or floor with the sliders. **Points**, **Solid** and **Both** change how the room is drawn.
 
-You need something that rotates smoothly (a lazy Susan, a swivel stand) and `angle-guide.pdf`.
+**Furniture planner**: place real-size furniture, drag it around, and see whether it fits.
+**R** turns it and **Delete** removes it.
 
-1. Print `angle-guide.pdf` and tape it to the table. The guide stays still.
-2. Center the turning stand over the cross in the middle of the guide.
-3. Fix the lidar on its side on the stand, so its spinning face is vertical. Put its scan plane as
-   close to the center as you can. Leave slack in the cable for half a turn.
-4. Fix a pointer to the stand that reaches the marks, and line it up with 0.
-5. Connect the lidar, open **3D room scan**, choose **Turn by hand, step by step** and click **Start scan**.
-6. Turn to the angle shown, let go, press **Space** and wait for the beep. Repeat to the end.
+**Room report** makes a PDF with the floor plan, a picture, every wall's size, your measurements and
+planned furniture, and how much paint, flooring and baseboard to expect. Add prices under
+**Estimate options** to get a cost. It counts only what the lidar saw, so measure by hand before
+you buy anything.
 
-**Redo last** goes back one slice. **Stop** keeps what you have so far. Start with 10 degree steps
-to check the setup, then use 3 degree steps for a decent scan. Stand in the same place for every
-capture, or below the lidar's view, because it will record you too.
+**Compare**: open or scan a room and click **Keep as before**. Later, scan it again and click
+**Show changes** to see what appeared and what is gone.
+
+Doorways and windows are found automatically. Glass is hard for a lidar, so check windows by eye.
+
+**Save** gives you a floor plan with dimensions (.svg), a CAD
+drawing in metres (.dxf), a scaled model for 3D printing (.stl), a solid model for Blender (.glb), points
+for CloudCompare or MeshLab (.ply), the raw recording (.npz) or a picture. Sizes are estimates, good
+to several centimetres. Don't use them for anything that has to fit exactly.
+
+If a room looks wrong, open **Fix alignment**: **Un-mirror** if it is flipped, **Axis offset** if
+walls are doubled, **Rotate slices** if the floor is tilted.
+
+## Scan an object
+
+The lidar stays still and the object turns. Best for things 4 to 12 inches across, such as vases,
+boxes, helmets and plush toys. Expect about half an inch of error and rounded detail.
+
+1. Put the object in the middle of a lazy Susan.
+2. Stand a paper towel tube, or something else tall and narrow, near the edge of the lazy Susan.
+   It has to be **taller than the object**. The app uses it to time the spin and find the center.
+3. Lay the lidar on its side, 1 to 2 feet away, with its **arrow pointing at the middle**. Raise it
+   on books to about the height of the object's top.
+4. In **3D map**, choose **Object on a turntable** and click **Start scan**. The object should show
+   at the top of the chart, at 0 degrees.
+5. Turn the lazy Susan steadily, about 25 seconds per circle, for 3 or more circles. Press **Space**.
+
+**3D print** saves it at its real size in millimetres. Shiny, clear and very dark things scan badly.
+Handles, holes and hollow insides come out filled in. If a scan fails, **Save these readings** keeps
+the data so the problem can be looked into.
+
+## Walk
+
+Maps a whole floor while you carry the lidar, plugged into a laptop.
+
+1. Hold the lidar flat and the right way up, at waist to chest height. Open **Walk** and click
+   **Start walking**.
+2. Walk slowly through every room, turning gently. Finish where you started.
+3. Click **Finish**. The map opens as a floor plan with walls and doorways.
+
+If it loses its place, go back to a spot it has already seen and wait a moment. A walk only
+measures at one height, so wall heights are assumed to be 8 feet.
 
 ## 3D room scan with an Arduino and servo
 
 You need an Arduino Uno R4, a 180-degree servo and a separate 5 V supply for the servo.
-Set **How will the lidar turn?** to **Arduino and servo**.
+Set **How the lidar turns** to **Arduino and servo**.
 
 **Wiring**
 
@@ -76,20 +124,13 @@ the **Servo** library if asked, and upload. Close the Serial Monitor afterwards.
 so its spinning face is vertical, and put its scan plane as close to the servo's axis as you can.
 Leave enough slack in the lidar's cable for half a turn.
 
-**Scanning**: connect the lidar, open the **3D room scan** tab, pick the Arduino's port and click
+**Scanning**: connect the lidar, open **3D map**, pick the Arduino's port and click
 **Start scan**. Keep hands and cables clear, because the servo can jump when it first moves.
 
-## Adjusting the result (no rescan needed)
-
-- Floor isn't at the bottom, or is tilted: change **Rotate slices**, in 90 degree jumps first.
-- Room is mirrored: tick **Un-mirror the room**.
-- Walls don't meet or look doubled: change **Axis offset**.
-- The mount shows up in the middle: raise **Ignore within**.
-- Can't see inside: drag **Hide the top**.
-
-The `.ply` file is in metres and opens in CloudCompare or MeshLab.
-
-## Run from source
+## Run or change it
 
     python -m pip install -r requirements.txt
     python app.py
+
+`page.py` holds the packed window. To change the window, edit the files in `web/`, then run
+`npm install` and `npm run build` there. It uses three.js (MIT) and the Barlow typeface (OFL).

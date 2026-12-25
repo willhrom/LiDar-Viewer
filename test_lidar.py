@@ -3,7 +3,17 @@ import unittest
 
 from cloud import build_cloud
 from lidar import DemoLidar, parse_nodes
+import numpy as np
+
+import cloud
+import engine
+import merge
+import report
+import room
+import home
 import spin
+import thing
+import walk
 from turntable import STEP, Scan
 
 
@@ -81,6 +91,175 @@ class HandScanTest(unittest.TestCase):
             lidar.close()
 
 
+class RoomTest(unittest.TestCase):
+    def test_demo_room_becomes_four_walls_and_a_box(self):
+        c = build_cloud([(t, DemoLidar._vertical_slice(t)) for t in range(0, 180)])
+        r = room.build(c)
+        long = [w for w in r["walls"] if abs(w[2] - w[0]) + abs(w[3] - w[1]) > 1.5]
+        self.assertEqual(len(long), 4)
+        self.assertAlmostEqual(r["ceiling"] - r["floor"], 2.6, delta=0.1)
+        self.assertTrue(all(1 < x < 2.4 and -0.8 < y < 1 for x, y, _ in r["things"]))
+        self.assertGreater(len(r["things"]), 10)
+        self.assertEqual([p[0] for p in room.meshes(r)], ["Floor", "Walls", "Furniture"])
+
+
+class MergeTest(unittest.TestCase):
+    def test_finds_a_scan_that_was_moved(self):
+        c = build_cloud([(t, DemoLidar._vertical_slice(t)) for t in range(0, 180)])
+        moved = merge.place(c, (-70, 0, 0, 0))
+        old, new = merge.Outline(c), merge.Outline(moved)
+        fits = merge.find_poses([(old, (0, 0, 0, 0))], new)
+        # This plain rectangle looks much the same turned half way round.
+        self.assertFalse(merge.is_sure(fits))
+        back = merge.place(moved, fits[0][1])
+        self.assertLess(abs(back - c).max(), 0.15)
+
+
+class EngineTest(unittest.TestCase):
+    def test_recordings_make_a_map_that_can_be_saved(self):
+        turns = SpinTest().spin(lambda t: 12 * t, 340)
+        data = cloud.recording_bytes(turns)
+        app = engine.Engine(remember=False)
+        try:
+            app.open_file(data, "one.npz")
+            app.open_file(data, "two.npz")
+            end = time.monotonic() + 40
+            while app.busy and time.monotonic() < end:
+                time.sleep(0.05)
+            state = app.state()
+            self.assertEqual((state["scans"], state["scan"]), (2, None))
+            self.assertAlmostEqual(app.room()["area"], 24, delta=2)
+            self.assertIn("sq ft", app.export("svg")[1].decode())
+            self.assertEqual(app.export("npz")[1][:2], b"PK")
+            before = app.points()
+            app.set_adjust({"reverse": True})
+            app.set_adjust({"reverse": False})
+            self.assertEqual(before, app.points())
+            app.set_notes({"items": [{"name": "Desk", "x": 0, "y": 0, "w": 1.2, "d": 0.6,
+                                      "h": 0.7, "turn": 10}]})
+            saved = app.export("project")[1]
+            self.assertIn("Desk", app.export("svg")[1].decode())
+            self.assertIn(b"AC1009", app.export("dxf")[1])
+            name, pdf = app.report({"title": "Den (north)", "paintPrice": "40"})
+            self.assertEqual((name, pdf[:5], pdf[-6:]), ("room-report.pdf", b"%PDF-", b"%%EOF\n"))
+            self.assertIn(rb"(Den \(north\))", pdf)
+            with self.assertRaises(engine.UserError):
+                app.report({"coats": "many"})
+            app.keep_before()
+            app.remove_last()
+            self.assertEqual(app.state()["scans"], 1)
+            app.open_file(saved, "saved.c1map")
+            self.assertEqual((app.state()["scans"], app.notes["items"][0]["name"]), (2, "Desk"))
+            self.assertGreater(len(app.changes()), 100_000)
+            with self.assertRaises(engine.UserError):
+                app.open_file(b"not a recording", "x")
+        finally:
+            app.close()
+
+
+class WalkTest(unittest.TestCase):
+    def test_walk_makes_a_map_with_doorways(self):
+        rng = np.random.default_rng(1)
+        walker, t = walk.Walker(), 0.0
+        while t < home.SECONDS:
+            self.assertTrue(walker.add(home.turn(t, t + 0.1, rng=rng)))
+            t += 0.1
+        self.assertGreater(walker.loops, 0)
+        walker.finish()
+        r = room.build_flat(walker.scans())
+        widths = [np.hypot(o["line"][2] - o["line"][0], o["line"][3] - o["line"][1])
+                  for o in r["openings"]]
+        self.assertGreaterEqual(sum(abs(w - 0.9) < 0.1 for w in widths), 5)
+        long = max(np.hypot(w[2] - w[0], w[3] - w[1]) for w in r["walls"])
+        self.assertLess(long, 11.3)
+
+    def test_finds_a_window(self):
+        slices = []
+        for table in range(0, 180):
+            points = []
+            for a, d in DemoLidar._vertical_slice(table):
+                x, y, z = build_cloud([(table, [(a, d)])])[0]
+                # A window in the wall at x = 3, with garden beyond it.
+                if x > 2.9 and -1 < y < 0.4 and -0.2 < z < 0.8:
+                    d *= 2
+                points.append((a, d))
+            slices.append((table, points))
+        r = room.build(build_cloud(slices))
+        windows = [o for o in r["openings"] if o["kind"] == "window"]
+        self.assertEqual(len(windows), 1)
+        self.assertAlmostEqual(windows[0]["high"] - windows[0]["low"], 1.0, delta=0.25)
+
+
+class ReportTest(unittest.TestCase):
+    def test_paint_and_flooring_for_a_known_room(self):
+        # 4 x 3 m and 2.5 m high, seen from inside, with one 1 x 1 m window.
+        box = [(0, 0), (4, 0), (4, 3), (0, 3)]
+        made = {"walls": [(*a, *b) for a, b in zip(box, box[1:] + box[:1])], "things": [],
+                "outlines": [((2, 1.5), box)], "floor": 0.0, "ceiling": 2.5, "area": 12.0,
+                "flat": False, "openings": [{"kind": "window", "line": (1, 0, 2, 0), "low": 1.0,
+                                             "high": 2.0, "wall": 0}]}
+        q = report.quantities(made)
+        self.assertEqual([w["sides"] for w in q["walls"]], [1, 1, 1, 1])
+        self.assertAlmostEqual(q["paint"], 34)
+        self.assertAlmostEqual(q["trim"], 14)
+        rows = report.estimates(q, "ft", 2, 350, 10, 40, 0)
+        self.assertEqual(rows[0][1], "3 gallons")     # 366 sq ft x 2 / 350 = 2.1
+        self.assertEqual(rows[0][3], 120)
+        self.assertEqual(rows[1][1], "142 sq ft")     # 129.2 sq ft plus 10%
+        self.assertEqual(report.names(28)[-2:], ["AA", "AB"])
+
+
+class ObjectTest(unittest.TestCase):
+    def turns(self, shape, roll=0.0, count=560, spin=lambda t: 20 * t):
+        rng = np.random.default_rng(3)
+        return [(k * 0.1, k * 0.1 + 0.1, thing.pretend(k * 0.1, k * 0.1 + 0.1, spin, shape,
+                                                       roll=roll, rng=rng))
+                for k in range(count)]
+
+    def test_measures_a_box(self):
+        size = thing.solve(self.turns("box"))["size"]
+        for name, want in (("width", 0.18), ("depth", 0.10), ("height", 0.14)):
+            self.assertAlmostEqual(size[name], want, delta=0.016)
+        self.assertAlmostEqual(size["volume"], 0.00252, delta=0.0004)
+
+    def test_works_with_the_lidar_on_its_other_side(self):
+        turns = [(s, e, [((360 - a) % 360, d) for a, d in p]) for s, e, p in self.turns("vase")]
+        made = thing.solve(turns)
+        self.assertAlmostEqual(made["size"]["height"], 0.22, delta=0.015)
+        self.assertAlmostEqual(made["axis"], 0.45, delta=0.01)
+
+    def test_explains_what_is_wrong(self):
+        with self.assertRaisesRegex(thing.ThingError, "Nothing seemed to turn"):
+            thing.solve(self.turns("box", spin=lambda t: 0 * t))
+        with self.assertRaisesRegex(thing.ThingError, "at least twice"):
+            thing.solve(self.turns("box", count=150))
+
+    def test_saves_and_opens(self):
+        app = engine.Engine(remember=False)
+        try:
+            app.open_file(cloud.recording_bytes(self.turns("vase"), "object"), "object.npz")
+            while app.busy:
+                time.sleep(0.02)
+            self.assertTrue(app.state()["object"], app.note)
+            name, data = app.export("stl")
+            self.assertEqual((name, len(data)), ("object.stl", 84 + 50 * int.from_bytes(
+                data[80:84], "little")))
+            app.open_file(app.export("project")[1], "x.c1map")
+            self.assertEqual(app.export("npz")[0], "object.npz")
+            with self.assertRaises(engine.UserError):
+                app.room()
+        finally:
+            app.close()
+
+
+class CheckTest(unittest.TestCase):
+    def test_learns_offset_then_scale(self):
+        self.assertEqual(engine.fit_checks([[1000, 1020]]), (1.0, 20.0))
+        scale, offset = engine.fit_checks([[1000, 1020], [4000, 4050]])
+        self.assertAlmostEqual(scale, 1.01)
+        self.assertAlmostEqual(offset, 10)
+
+
 class SpinTest(unittest.TestCase):
     def spin(self, degrees_at, count):
         """Simulate a spin; the lidar's zero mark is 40 degrees from vertical."""
@@ -112,6 +291,20 @@ class SpinTest(unittest.TestCase):
     def test_flags_a_very_uneven_spin(self):
         times, degrees, _, _ = spin.solve(self.spin(lambda t: 14 * t - 0.09 * t * t, 385))
         self.assertTrue(spin.uneven(times, degrees))
+
+    def test_several_circles(self):
+        _, _, _, circle = spin.solve(self.spin(lambda t: 36 * t, 300))
+        self.assertAlmostEqual(circle, 10, delta=0.3)
+
+    def test_table_blocking_the_lower_half(self):
+        turns = [(s, e, [(a, 40 if 95 < (a + 40) % 360 < 265 else d) for a, d in p])
+                 for s, e, p in self.spin(lambda t: 6.5 * t, 600)]
+        times, degrees, roll, circle = spin.solve(turns)
+        degrees, _, _ = spin.straighten(turns, times, degrees, roll)
+        self.assertAlmostEqual(circle, 55.4, delta=1)
+        self.assertAlmostEqual(roll, 40, delta=1)
+        error = degrees - 6.5 * times
+        self.assertLess(abs(error - sorted(error)[len(error) // 2]).max(), 5)
 
     def test_rejects_a_lidar_that_is_not_turning(self):
         with self.assertRaises(spin.SpinError):

@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C1 Viewer {{version}}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%2312304a'/%3E%3Cpath d='M16 16L26 7' stroke='%23ff7db4' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%239ad6b0' stroke-width='2'/%3E%3C/svg%3E">
+<style>/*css*/</style>
+</head>
+<body data-view="live">
+<aside>
+  <header>
+    <h1>C1 Viewer</h1><span id="version">{{version}}</span>
+    <div class="switch small" id="units" role="group" aria-label="Units">
+      <button data-units="ft">ft</button><button data-units="m">m</button>
+    </div>
+  </header>
+
+  <section class="connection">
+    <label for="port">Lidar</label>
+    <div class="row"><select id="port"></select>
+      <button id="refresh" class="icon" title="Look for ports again" aria-label="Look for ports again">
+        <svg viewBox="0 0 20 20"><path d="M16 10a6 6 0 1 1-2-4.5M16 3v4h-4"/></svg></button></div>
+    <button id="connect" class="main">Connect</button>
+    <p id="link" role="status"></p>
+  </section>
+
+  <nav class="switch" id="views" role="group" aria-label="View">
+    <button data-view="live">Range</button><button data-view="map">3D map</button><button data-view="walk">Walk</button>
+  </nav>
+
+  <div class="panel" id="livePanel">
+    <section>
+      <h2>Beams</h2>
+      <p class="help" id="beamHelp">Click the chart to hold a beam in that direction. You can hold three.</p>
+      <div id="beams"></div>
+    </section>
+    <section>
+      <label class="check"><input type="checkbox" id="alarm"><span>Proximity alarm</span></label>
+      <div id="alarmOptions" hidden>
+        <div class="slider"><label for="alarmAt">Closer than</label><output id="alarmAtText"></output>
+          <input type="range" id="alarmAt" min="0.15" max="5" step="0.05" value="1"></div>
+        <label class="check"><input type="checkbox" id="sound" checked><span>Sound</span></label>
+      </div>
+    </section>
+    <section>
+      <label class="check"><input type="checkbox" id="motion"><span>Track movement</span></label>
+      <p class="help" id="motionText" hidden></p>
+      <button id="relearn" hidden>Learn the room again</button>
+      <label class="check"><input type="checkbox" id="heat"><span>Heatmap of movement</span></label>
+      <button id="clearHeat" hidden>Clear heatmap</button>
+    </section>
+    <section>
+      <h2>Zones and doorways</h2>
+      <p class="help" id="watchHelp"></p>
+      <div class="row"><button id="addZone">Add zone</button><button id="addLine">Add doorway</button></div>
+      <div id="watching"></div>
+      <pre id="log" hidden></pre>
+      <div class="row" id="logRow" hidden><button id="saveLog">Save log</button><button id="clearLog">Clear</button></div>
+      <details><summary>Phone alerts</summary>
+        <p class="help">Uses the free ntfy app. Subscribe to a topic there, then type the same topic here. Alerts go through ntfy.sh on the internet, and anyone who knows the topic can read them, so make it hard to guess.</p>
+        <div class="row"><input type="text" id="topic" placeholder="Topic" aria-label="ntfy topic" maxlength="64" spellcheck="false"><button id="saveTopic">Save</button></div>
+        <label class="check"><input type="checkbox" id="sendAlerts"><span>Alert me when a zone is entered</span></label>
+        <button id="testAlert">Send a test</button>
+      </details>
+    </section>
+    <section>
+      <h2>Session</h2>
+      <div class="row"><button id="record">Record</button><button id="openLive">Open session</button></div>
+      <div id="replayRow" hidden>
+        <input type="range" id="seek" min="0" max="0" value="0" aria-label="Position">
+        <div class="row"><button id="play">Play</button><select id="rate" aria-label="Speed"><option value="0.5">Half speed</option><option value="1" selected>Normal</option><option value="2">2 times</option><option value="5">5 times</option></select></div>
+        <p class="help" id="time"></p>
+      </div>
+      <button id="saveLive" hidden>Save session</button><input type="file" id="liveFile" accept=".c1live" hidden>
+    </section>
+    <section>
+      <h2>Accuracy</h2>
+      <p class="help" id="accuracy"></p>
+      <button id="uncheck" hidden>Forget these checks</button>
+    </section>
+    <section>
+      <label class="check"><input type="checkbox" id="trails" checked><span>Build up readings</span></label>
+      <div class="row"><button id="freeze">Freeze</button><button id="fit">Fit</button><button id="csv">Save CSV</button></div>
+    </section>
+  </div>
+
+  <div class="panel" id="mapPanel">
+    <section>
+      <h2>Scan</h2>
+      <label for="mode">What to scan</label>
+      <select id="mode"><option value="spin">Room, spin the lidar by hand</option>
+        <option value="step">Room, step by step</option><option value="servo">Room, Arduino and servo</option>
+        <option value="object">Object on a turntable</option></select>
+      <p class="help" id="objectHelp" hidden>The lidar stays still and the object turns. Lay the lidar on its side, 1 to 2 feet away, with its arrow pointing at the middle of the turntable. Raise it to about the top of the object. Stand a paper towel tube, or something else tall and narrow, near the turntable's edge. It has to be taller than the object.</p>
+      <div id="stepRow"><label for="step">Detail</label>
+        <select id="step"><option value="1">1° steps, 180 slices</option><option value="2">2° steps, 90 slices</option>
+          <option value="3" selected>3° steps, 60 slices</option><option value="5">5° steps, 36 slices</option>
+          <option value="10">10° steps, 18 slices</option></select></div>
+      <div id="tableRow"><label for="table">Arduino</label><select id="table"></select></div>
+      <div class="row"><button id="scan" class="main">Start scan</button><button id="add">Add another</button></div>
+      <p id="note" role="status"></p>
+      <button id="failed" hidden>Save these readings</button>
+      <div class="row"><button id="next">Try next fit</button><button id="remove">Remove last</button></div>
+      <button id="open">Open map or recordings</button><input type="file" id="files" accept=".c1map,.npz" multiple hidden>
+    </section>
+    <section class="needsMap">
+      <h2>Look</h2>
+      <div class="switch" id="look" role="group" aria-label="Show">
+        <button data-look="points">Points</button><button data-look="solid">Solid</button><button data-look="both">Both</button></div>
+      <label for="paint">Color points by</label>
+      <select id="paint"><option value="height">Height</option><option value="range">Distance from lidar</option><option value="scan">Scan</option><option value="change" hidden>What changed</option></select>
+      <div class="slider"><label for="top">Hide above</label><output id="topText"></output>
+        <input type="range" id="top" min="0" max="1000" value="1000"></div>
+      <div class="slider"><label for="bottom">Hide below</label><output id="bottomText"></output>
+        <input type="range" id="bottom" min="0" max="1000" value="0"></div>
+      <div class="slider"><label for="size">Point size</label><output id="sizeText"></output>
+        <input type="range" id="size" min="1" max="8" step="0.5" value="5"></div>
+    </section>
+    <section class="needsMap roomOnly">
+      <h2>Furniture planner</h2>
+      <select id="preset" aria-label="Item"></select><p class="help" id="presetSize"></p>
+      <div id="ownSize" hidden><input type="text" id="ownName" placeholder="Name" maxlength="40" aria-label="Name">
+        <div class="row"><input type="text" id="ownW" placeholder="Width" aria-label="Width"><input type="text" id="ownD" placeholder="Depth" aria-label="Depth"><input type="text" id="ownH" placeholder="Height" aria-label="Height"></div></div>
+      <button id="place">Place in the room</button>
+      <div id="itemTools" hidden><p class="help" id="itemText"></p><div class="row"><button id="turnItem">Turn 15°</button><button id="dropItem">Remove</button></div></div>
+    </section>
+    <section class="needsMap roomOnly">
+      <h2>Room report</h2>
+      <p class="help">A PDF with the floor plan, wall sizes, and paint and flooring estimates.</p>
+      <input type="text" id="reportTitle" placeholder="Name, such as Living room" aria-label="Report name" maxlength="48">
+      <details><summary>Estimate options</summary>
+        <div class="field"><label for="coats">Coats of paint</label><input type="number" id="coats" min="1" max="5" step="1" value="2"></div>
+        <div class="field"><label for="waste">Flooring waste, %</label><input type="number" id="waste" min="0" max="50" step="1" value="10"></div>
+        <div class="field"><label for="paintPrice" id="paintLabel"></label><input type="number" id="paintPrice" min="0" step="1" placeholder="None"></div>
+        <div class="field"><label for="floorPrice" id="floorLabel"></label><input type="number" id="floorPrice" min="0" step="0.5" placeholder="None"></div>
+      </details>
+      <button id="report" class="main">Make report</button>
+    </section>
+    <section class="needsMap" id="compareBox">
+      <h2>Compare</h2>
+      <p class="help" id="compareText"></p>
+      <div class="row"><button id="before">Keep as before</button><button id="compare">Show changes</button></div>
+    </section>
+    <section class="needsMap">
+      <h2>Save</h2>
+      <button data-save="project" class="main">Save map</button>
+      <div class="grid"><button data-save="svg" class="roomOnly">Floor plan</button><button data-save="dxf" class="roomOnly">CAD drawing</button><button data-save="stl">3D print</button><button data-save="glb">Solid model</button>
+        <button data-save="ply">Points</button><button data-save="npz" id="raw">Raw data</button></div>
+      <button id="picture">Picture of this view</button>
+    </section>
+    <details class="needsMap" id="fix"><summary>Fix alignment</summary>
+      <div class="field"><label for="roll">Rotate slices, °</label><input type="number" id="roll" min="-180" max="180" step="1"></div>
+      <div class="field"><label for="offset">Axis offset, mm</label><input type="number" id="offset" min="-200" max="200" step="5"></div>
+      <div class="field"><label for="near">Ignore within, cm</label><input type="number" id="near" min="5" max="200" step="5"></div>
+      <label class="check"><input type="checkbox" id="reverse"><span>Un-mirror the room</span></label>
+    </details>
+  </div>
+
+  <div class="panel" id="walkPanel">
+    <section>
+      <h2>Map a floor by walking</h2>
+      <p class="help">Carry the lidar flat, the right way up, at about waist or chest height. Walk slowly through each room and turn gently. Finish where you started.</p>
+      <button id="walkGo" class="main">Start walking</button>
+      <p id="walkNote" role="status" class="help"></p>
+    </section>
+    <section><p class="help">The lidar has to stay plugged into this computer, so carry a laptop with it. Your body will block part of its view, which is fine. Keeping it level matters more: a tilted lidar sees the floor instead of the walls.</p></section>
+  </div>
+</aside>
+
+<main>
+  <canvas id="gl"></canvas>
+  <canvas id="chart" aria-label="Live range chart"></canvas>
+  <canvas id="marks"></canvas>
+  <div id="tools" role="toolbar" aria-label="3D tools">
+    <div class="group" id="cameras">
+      <button data-camera="orbit" title="Orbit"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><ellipse cx="12" cy="12" rx="10" ry="4.5"/></svg><span>Orbit</span></button>
+      <button data-camera="plan" title="Plan"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM4 13h7M15 4v9"/></svg><span>Plan</span></button>
+      <button data-camera="walk" title="Walk"><svg viewBox="0 0 24 24"><circle cx="13" cy="4.5" r="2"/><path d="M8 21l3-6 3 2v4M11 15l1-6-4 3M12 9l3 3h3"/></svg><span>Walk</span></button>
+    </div>
+    <div class="group" id="measures">
+      <button data-measure="distance" title="Distance"><svg viewBox="0 0 24 24"><path d="M4 20L20 4M2.5 15.500l6 6M15.500 2.500l6 6"/></svg><span>Distance</span></button>
+      <button data-measure="height" title="Height"><svg viewBox="0 0 24 24"><path d="M12 3v18M7 3h10M7 21h10M9 7l3-4 3 4M9 17l3 4 3-4"/></svg><span>Height</span></button>
+      <button data-measure="angle" title="Angle"><svg viewBox="0 0 24 24"><path d="M20 20H4L16 4M11 20a7 7 0 0 0-2.800-5.600"/></svg><span>Angle</span></button>
+      <button data-measure="area" title="Area"><svg viewBox="0 0 24 24"><path d="M4 8l9-4 7 6-3 10H6z"/></svg><span>Area</span></button>
+      <button id="clear" title="Clear measurements"><svg viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19"/></svg><span>Clear</span></button>
+    </div>
+  </div>
+  <div id="hint" role="status"></div>
+  <div id="guide" hidden>
+    <canvas id="dial" width="280" height="280"></canvas>
+    <strong id="guideTitle"></strong><p id="guideText"></p>
+    <div class="row"><button id="capture" class="main"></button><button id="redo">Redo last</button></div>
+  </div>
+  <div id="empty"><strong></strong><p></p><button id="reopen" hidden>Open the last map</button></div>
+  <div id="toast" role="alert"></div>
+  <footer id="readout"></footer>
+</main>
+<script>/*js*/</script>
+</body>
+</html>

@@ -71,6 +71,8 @@ class Scan:
         self.mode = mode
         self.roll = None       # found by a spin scan: turns the floor level
         self.uneven = False    # a spin scan whose speed changed too much
+        self.axis_mm = self.side_mm = 0.0  # found by a spin scan: how far off center
+        self.recording = []    # a spin scan's raw turns
         self.circle = 0.0      # found by a spin scan: seconds per circle
         self.pace = getattr(source, "SPIN_SECONDS", 60)  # suggested, per circle
         self.started = 0.0     # when recording began
@@ -133,15 +135,10 @@ class Scan:
         if self._next_command() is None:
             return
         demo = hasattr(self.source, "spin")
-        turns = []
+        turns = self.recording
 
         def record(start, end, points):
             turns.append((start, end, points))
-            # A preview that assumes the suggested pace. The real speed comes later.
-            angle = (end - self.started) / self.pace * 360
-            if angle <= 360:
-                self.slices.append((angle, points))
-                self.version += 1
 
         self.started = time.monotonic()
         if demo:
@@ -166,8 +163,13 @@ class Scan:
             self.source.listener = None
             if demo:
                 self.source.spin(False)
+        self._work_out(turns)
+
+    def _work_out(self, turns):
         self.state = "working"
         times, degrees, self.roll, self.circle = spin.solve(turns)
+        degrees, self.axis_mm, self.side_mm = spin.straighten(
+            turns, times, degrees, self.roll)
         self.uneven = spin.uneven(times, degrees)
         self.slices = spin.to_slices(turns, times, degrees)
         self.version += 1
@@ -242,3 +244,14 @@ class Scan:
             seen = self.source.turns
             points = points + self.source.latest
         return points
+
+
+class SavedScan(Scan):
+    """A spin scan read from a raw data file instead of the lidar."""
+
+    def __init__(self, turns, name):
+        super().__init__(None, None, 5, SPIN)
+        self.recording, self.name = turns, name
+
+    def _run(self):
+        self._work_out(self.recording)

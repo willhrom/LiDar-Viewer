@@ -1,8 +1,11 @@
-"""Turns lidar slices into a 3D point cloud, draws it and saves it."""
+"""Turns lidar slices into a 3D point cloud, and into files."""
+import io
+
 import numpy as np
 
 
-def build_cloud(slices, roll=0.0, offset_mm=0.0, min_mm=150.0, reverse=False):
+def build_cloud(slices, roll=0.0, offset_mm=0.0, min_mm=150.0, reverse=False,
+                side_mm=0.0):
     """Return an (n, 3) array in metres, with z up and the lidar at the origin.
 
     slices: [(turntable_deg, [(angle_deg, distance_mm), ...]), ...]
@@ -11,6 +14,8 @@ def build_cloud(slices, roll=0.0, offset_mm=0.0, min_mm=150.0, reverse=False):
     roll: how far to rotate each slice so the floor comes out level and down.
     offset_mm: how far the scan plane sits from the turntable's axis,
                towards the lidar's top.
+    reverse: mirror the result, for a stand that turned clockwise.
+    side_mm: how far the lidar's center sits sideways from that axis.
     """
     parts = []
     for table_deg, points in slices:
@@ -21,15 +26,15 @@ def build_cloud(slices, roll=0.0, offset_mm=0.0, min_mm=150.0, reverse=False):
         a = a[keep]
         t = np.radians(np.asarray(table_deg, dtype=np.float64))
         t = t[keep] if t.ndim else t
-        t = -t if reverse else t
         ang, d = np.radians(a[:, 0] + roll), a[:, 1] / 1000
-        across, up = d * np.sin(ang), d * np.cos(ang)
+        across, up = d * np.sin(ang) + side_mm / 1000, d * np.cos(ang)
         off = offset_mm / 1000
         parts.append(np.column_stack((
             off * np.cos(t) - across * np.sin(t),
             off * np.sin(t) + across * np.cos(t),
             up)))
-    return np.concatenate(parts) if parts else np.empty((0, 3))
+    cloud = np.concatenate(parts) if parts else np.empty((0, 3))
+    return cloud * [-1, 1, 1] if reverse else cloud
 
 
 def height_colors(z):
@@ -43,36 +48,30 @@ def height_colors(z):
                             for i in range(3)]).astype(np.uint8)
 
 
-def render(cloud, colors, width, height, yaw, pitch, zoom, background):
-    """Draw the cloud and return it as PPM bytes, which Tk can load."""
-    img = np.empty((height, width, 3), np.uint8)
-    img[:] = background
-    if len(cloud):
-        low, high = np.percentile(cloud, (1, 99), axis=0)
-        p = cloud - (low + high) / 2
-        size = max(np.linalg.norm(high - low), 0.1)
-        cy, sy = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
-        cp, sp = np.cos(np.radians(pitch)), np.sin(np.radians(pitch))
-        x = p[:, 0] * cy - p[:, 1] * sy
-        away = p[:, 0] * sy + p[:, 1] * cy
-        y = p[:, 2] * cp + away * sp
-        depth = away * cp - p[:, 2] * sp + size * 1.5
-        ok = depth > size * 0.05
-        x, y, depth, rgb = x[ok], y[ok], depth[ok], colors[ok]
-        scale = min(width, height) * 1.35 * zoom / depth
-        order = np.argsort(-depth)  # far first, so near points end up on top
-        px = (width / 2 + x * scale)[order].astype(int)
-        py = (height / 2 - y * scale)[order].astype(int)
-        shade = np.clip(1.6 - depth / size * 0.55, 0.35, 1)[order, None]
-        rgb = (rgb[order] * shade).astype(np.uint8)
-        ok = (px >= 0) & (py >= 0) & (px < width - 1) & (py < height - 1)
-        px, py, rgb = px[ok], py[ok], rgb[ok]
-        for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
-            img[py + dy, px + dx] = rgb
-    return b"P6 %d %d 255\n" % (width, height) + img.tobytes()
+def recording_bytes(turns, kind="spin"):
+    """A spin scan or a walk exactly as the lidar sent it, as a .npz file."""
+    out = io.BytesIO()
+    np.savez_compressed(
+        out, kind=kind, start=[t[0] for t in turns], end=[t[1] for t in turns],
+        count=[len(t[2]) for t in turns],
+        points=np.concatenate([np.asarray(t[2], np.float32).reshape(-1, 2) for t in turns]))
+    return out.getvalue()
 
 
-def save_ply(path, cloud, colors):
+def load_recording(data):
+    """Read the bytes of a file made by recording_bytes. Returns (turns, kind)."""
+    with np.load(io.BytesIO(data), allow_pickle=False) as f:
+        ends = np.cumsum(f["count"])
+        points, start, end = f["points"], f["start"], f["end"]
+        kind = str(f["kind"]) if "kind" in f.files else "spin"
+    if points.ndim != 2 or points.shape[1] != 2 or not len(ends) or ends[-1] != len(points):
+        raise ValueError("not a C1 Viewer recording")
+    return [(float(a), float(b), [tuple(p) for p in points[i:j].tolist()])
+            for a, b, i, j in zip(start, end, np.concatenate(([0], ends[:-1])), ends)], kind
+
+
+def ply_bytes(cloud, colors):
+    """The cloud as a .ply file."""
     data = np.empty(len(cloud), dtype=[("p", "<f4", 3), ("c", "u1", 3)])
     data["p"], data["c"] = cloud, colors
     header = ("ply\nformat binary_little_endian 1.0\ncomment units: metres\n"
@@ -80,6 +79,4 @@ def save_ply(path, cloud, colors):
               "property float x\nproperty float y\nproperty float z\n"
               "property uchar red\nproperty uchar green\nproperty uchar blue\n"
               "end_header\n")
-    with open(path, "wb") as f:
-        f.write(header.encode("ascii"))
-        f.write(data.tobytes())
+    return header.encode("ascii") + data.tobytes()
