@@ -7,7 +7,9 @@ const js = await build({ entryPoints: ["main.js"], bundle: true, minify: true, w
   format: "iife", target: "chrome110", legalComments: "inline" });
 const css = await build({ entryPoints: ["style.css"], bundle: true, minify: true, write: false,
   loader: { ".woff2": "dataurl" } });
+const icon = "data:image/png;base64," + readFileSync("icon.png").toString("base64");
 const html = readFileSync("index.html", "utf8")
+  .replace("/*icon*/", () => icon)
   .replace("/*css*/", () => css.outputFiles[0].text)
   .replace("/*js*/", () => js.outputFiles[0].text.replaceAll("</script", "<\\/script"));
 const packed = deflateSync(Buffer.from(html), { level: 9 }).toString("base64");

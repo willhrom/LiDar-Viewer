@@ -15,8 +15,10 @@ import numpy as np
 import clean
 import cloud
 import compare
+import locate
 import merge
 import plan
+import refine
 import report
 import room
 import settle
@@ -59,6 +61,9 @@ def fit_checks(checks):
     return 1.0, float((true - raw).mean())
 
 
+MAPPER = 3        # goes up when walks are mapped better, so that saved ones get redrawn
+
+
 class Walk:
     """A walk through the building, mapped as it happens."""
 
@@ -76,6 +81,7 @@ class Walk:
         self._thread.start()
 
     def _run(self):
+        last = None
         try:
             if self.source:
                 while not self._stop.is_set():
@@ -86,13 +92,16 @@ class Walk:
                             break
                         continue
                     self.turns.append(turn)
-                    self.walker.add(turn[2], turn[1] - turn[0])
+                    self.walker.add(turn[2], turn[1] - turn[0],
+                                    turn[1] - last if last else None)
+                    last = turn[1]
                 self.source.listener = None
                 if isinstance(self.source, DemoLidar):
                     self.source.walk(False)
             else:
                 for start, end, points in self.turns:
-                    self.walker.add(points, end - start)
+                    self.walker.add(points, end - start, end - last if last else None)
+                    last = end
             self.state = "working"
             if len(self.walker.keys) > 1:
                 self.walker.finish()
@@ -149,7 +158,7 @@ class Engine:
         self.lock = threading.RLock()
         self.remember = remember
         self.settings = {"units": "ft", "checks": [], "phone": "",
-                         "report": {}}
+                         "report": {}, "storey": 2.74}
         if remember:
             try:
                 with open(data_path("settings.json"), encoding="utf-8") as f:
@@ -158,6 +167,8 @@ class Engine:
                     self.settings["units"] = saved["units"]
                 self.settings["checks"] = [[float(a), float(b)] for a, b in
                                            saved.get("checks", [])][:12]
+                if 2 <= float(saved.get("storey", 0)) <= 8:
+                    self.settings["storey"] = float(saved["storey"])
                 self.settings["phone"] = str(saved.get("phone", ""))
                 if isinstance(saved.get("report"), dict):
                     self.settings["report"] = saved["report"]
@@ -171,11 +182,15 @@ class Engine:
         self.placed = []             # earlier scans: [[cloud, pose, outline, recording], ...]
         self.pose, self.fits, self.queue = HERE, [], []
         self.walk = None             # a walk being mapped
-        self.flat = None             # a finished walk map: {"scans", "path", "turns"}
+        # Finished walks, one per floor of the building, lowest first: {"name", "level",
+        # "flat": the walk's map, "pose": (turn, x, y) in the building, "notes"}.
+        self.floors, self.floor = [], 0
+        self.walk_as = None          # what the walk being mapped is for
+        self.finder = None           # finds the lidar on a finished map
         self.watching = None         # an object scan being made
         self.thing = None            # a finished object: {"made", "turns"}
         self.before = None           # an earlier map, kept to compare with
-        self.notes = {"marks": [], "items": []}   # measurements and planned furniture
+        self._notes = {"marks": [], "items": []}   # measurements and planned furniture
         self.changed = None          # the newest map and notes, waiting to be saved
         self.failed_object = None    # readings of an object scan that didn't work
         self.saved_version, self.change_time = None, 0.0
@@ -189,6 +204,35 @@ class Engine:
         self.refresh()
         self.closing = threading.Event()
         threading.Thread(target=self._watch, daemon=True).start()
+
+    @property
+    def flat(self):
+        """The walk map of the floor being shown."""
+        return self.floors[self.floor]["flat"] if self.floors else None
+
+    @flat.setter
+    def flat(self, made):
+        self.floors, self.floor = [], 0
+        if made:
+            self.floors = [self._new_floor(made, 1, (0.0, 0.0, 0.0))]
+
+    @property
+    def notes(self):
+        return self.floors[self.floor]["notes"] if self.floors else self._notes
+
+    @notes.setter
+    def notes(self, notes):
+        if self.floors:
+            self.floors[self.floor]["notes"] = notes
+        else:
+            self._notes = notes
+
+    @staticmethod
+    def _new_floor(made, level, pose, name=None, notes=None):
+        usual = f"Floor {level}" if level > 0 else "Basement" if level == 0 \
+            else f"Basement {1 - level}"
+        return {"name": name or usual, "level": level, "flat": made, "pose": pose,
+                "notes": notes or {"marks": [], "items": []}}
 
     # Lidar ----------------------------------------------------------------
     def refresh(self):
@@ -218,6 +262,7 @@ class Engine:
                 self.walk.finish()
             if self.watching:
                 self.watching.finish()
+            self._stop_finding()
         if source:
             source.close()
 
@@ -230,7 +275,7 @@ class Engine:
     @property
     def busy(self):
         return bool(self.scan and self.scan.active) or not self.finished \
-            or bool(self.walk) or bool(self.watching)
+            or bool(self.walk) or bool(self.watching) or bool(self.finder)
 
     def say(self, text, warn=False):
         self.note, self.warn = text, warn
@@ -284,8 +329,9 @@ class Engine:
                                     self.scan.recording if self.scan else []])
         else:
             self.placed = []
-            self.notes = {"marks": [], "items": []}
         self.flat = self.thing = None
+        if not adding:
+            self.notes = {"marks": [], "items": []}
         self.pose, self.fits = HERE, []
         self.adjust.update(roll=0.0, offset=0.0)
         self.scan, self.seen, self.finished = scan, 0, False
@@ -330,6 +376,8 @@ class Engine:
                 self.source = None
             if self.walk and not self.walk.active:
                 self._walked()
+            if self.finder and self.finder.status == "stopped":
+                self._stop_finding()
             if self.watching and self.watching.state == "done":
                 self._watched()
             scan = self.scan
@@ -345,8 +393,13 @@ class Engine:
             straight = self._settle(scan) if scan.mode != SPIN else None
             if scan.roll is not None:
                 self.adjust.update(roll=round(scan.roll, 1), offset=round(scan.axis_mm))
+        # Fitting takes a few seconds, so it runs without holding the lock.
+        fixed = self._refine(scan) if scan.slices else None
+        with self.lock:
+            if fixed:
+                scan.fix, scan.shift, scan.found = fixed
+                self.adjust.update(roll=scan.found[0], offset=scan.found[1])
             self.version += 1
-        # Fitting takes a second or two, so it runs without holding the lock.
         text, warn = "", False
         if state == "error":
             text, warn = scan.message, True
@@ -379,14 +432,24 @@ class Engine:
                 self.finished = True
 
     # Walking --------------------------------------------------------------
-    def start_walk(self):
+    def start_walk(self, side=None):
+        """side: None for a new map, or "above" or "below" to add a floor to this one."""
         with self.lock:
             if self.busy:
                 raise UserError("A scan is already running.")
             if not self.source or self.source.status != "scanning":
                 raise UserError("Connect the lidar first.")
             self.say("")
+            self.walk_as = self._level(side)
             self.walk = Walk(self.source)
+
+    def _level(self, side):
+        if side is None:
+            return None
+        if side not in ("above", "below") or not self.floors:
+            raise UserError("Map a first floor before adding another one.")
+        levels = [f["level"] for f in self.floors]
+        return {"level": max(levels) + 1 if side == "above" else min(levels) - 1}
 
     def finish_walk(self):
         if self.walk:
@@ -398,17 +461,138 @@ class Engine:
         if walk.state == "failed" or len(walker.keys) < 4:
             self.say("That walk was too short to make a map.", True)
             return
-        self.scan, self.placed, self.pose, self.fits = None, [], HERE, []
-        self.notes, self.thing = {"marks": [], "items": []}, None
-        self.flat = {"scans": walker.scans(), "cells": walker.walls(),
-                     "open": walker.open_floor(),
-                     "path": np.array(walker.path)[:, :2],
-                     "turns": walk.turns}
+        made = {"scans": walker.scans(), "cells": walker.walls(),
+                "open": walker.open_floor(), "surface": walker.surface(),
+                "path": np.array(walker.path)[:, :2], "turns": walk.turns}
+        what, self.walk_as = self.walk_as, None
+        if what and "redraw" in what:             # a map from an older version
+            f = self.floors[what["redraw"]]
+            if len(self.floors) > 1 and len(f["flat"]["cells"]):
+                f["pose"] = self._line_up(made, [f])       # over where it was before
+            f["flat"] = made
+            self.version += 1
+            if not self._redraw(what["then"]):
+                self.say("Map opened, and drawn again with this version's better mapping.")
+            return
+        self.scan, self.placed, self.pose, self.fits, self.thing = None, [], HERE, [], None
+        if what:
+            self._add_floor(made, what["level"])
+        else:
+            self.flat, self.notes = made, {"marks": [], "items": []}
         self.say(f"Walk mapped. You walked for {len(walker.path) / 10:.0f} seconds"
                  + (", and the path met itself again, which makes the map more accurate."
                     if walker.loops else ". Next time, end where you started: it makes the "
                     "map more accurate."))
         self.version += 1
+
+    def _redraw(self, waiting):
+        """Map the next floor again from its own readings. False when none are left."""
+        for k, i in enumerate(waiting):
+            if self.floors[i]["flat"]["turns"]:
+                self.walk_as = {"redraw": i, "then": waiting[k + 1:]}
+                self.walk = Walk(turns=self.floors[i]["flat"]["turns"])
+                return True
+        return False
+
+    def _line_up(self, made, others):
+        house = np.concatenate([self._in_house(f["flat"]["cells"], f["pose"]) for f in others])
+        return locate.line_up(made["cells"], house)
+
+    @staticmethod
+    def _in_house(points, pose):
+        c, s = np.cos(np.radians(pose[0])), np.sin(np.radians(pose[0]))
+        return np.column_stack((points[:, 0] * c - points[:, 1] * s + pose[1],
+                                points[:, 0] * s + points[:, 1] * c + pose[2]))
+
+    def _add_floor(self, made, level, name=None, notes=None):
+        beside = min(self.floors, key=lambda f: abs(f["level"] - level))
+        new = self._new_floor(made, level, self._line_up(made, [beside]), name, notes)
+        self.floors = sorted([*self.floors, new], key=lambda f: f["level"])
+        self.floor = self.floors.index(new)
+        self.version += 1
+
+    def change_floor(self, change):
+        """Show, rename, move or remove a floor."""
+        with self.lock:
+            if self.walk or not self.floors:
+                raise UserError("Wait for the walk to finish first.")
+            f = self.floors[self.floor]
+            if "show" in change:
+                k = int(change["show"])
+                if not 0 <= k < len(self.floors):
+                    raise UserError("That floor isn't there any more.")
+                self.floor = k
+            elif "name" in change:
+                f["name"] = str(change["name"]).strip()[:24] or f["name"]
+            elif "move" in change:
+                dx, dy = (max(-5.0, min(5.0, float(v))) for v in change["move"])
+                f["pose"] = (f["pose"][0], f["pose"][1] + dx, f["pose"][2] + dy)
+            elif "turn" in change:              # about the middle of the floor
+                turn = float(change["turn"])
+                if turn not in (90, -90, 180):
+                    raise UserError("Floors turn by quarter turns.")
+                middle = f["flat"]["cells"].mean(axis=0)[None]
+                was = self._in_house(middle, f["pose"])[0]
+                now = self._in_house(middle, ((f["pose"][0] + turn) % 360, 0, 0))[0]
+                f["pose"] = ((f["pose"][0] + turn) % 360, *(float(v) for v in was - now))
+            elif "height" in change:
+                height = float(change["height"])
+                if not 2 <= height <= 8:
+                    raise UserError("Floors are between 6' 7\" and 26 feet apart.")
+                self.settings["storey"] = height
+                self._save_settings()
+            elif change.get("remove") and len(self.floors) > 1:
+                self._idle()
+                self.floors.remove(f)
+                self.floor = max(0, self.floor - 1)
+            self.version += 1
+
+    def house(self):
+        """Every floor's solid model and where it stands."""
+        with self.lock:
+            floors = list(self.floors)
+        out = []
+        for f in floors:
+            made = self._solid(f["flat"])
+            if isinstance(made, Exception):
+                continue
+            out.append({"name": f["name"], "pose": f["pose"], "room": made,
+                        "z": (f["level"] - 1) * self.settings["storey"]})
+        return out
+
+    # Finding the lidar on a map ---------------------------------------------
+    def find(self):
+        with self.lock:
+            if self.finder:
+                self._stop_finding()
+                return
+            if self.busy:
+                raise UserError("Wait for the scan to finish first.")
+            if not self.source or self.source.status != "scanning":
+                raise UserError("Connect the lidar first.")
+            if not self.floors:
+                raise UserError("Map a floor by walking first, or open a saved walk.")
+            self.say("")
+            self.finder = locate.Finder([f["flat"]["surface"] for f in self.floors], self.source)
+            if isinstance(self.source, DemoLidar):
+                self.source.walk(True)
+
+    def _stop_finding(self):
+        if self.finder:
+            self.finder.stop()
+            self.finder = None
+            if isinstance(self.source, DemoLidar):
+                self.source.walk(False)
+
+    def where(self):
+        """Where the lidar is on the map: [floor, x, y, heading], or None."""
+        finder = self.finder
+        place = finder and finder.where()
+        if place and place[0] != self.floor and place[0] < len(self.floors):
+            with self.lock:                     # it went up or down the stairs
+                self.floor = place[0]
+                self.version += 1
+        return place
 
     def _watched(self):
         job, self.watching = self.watching, None
@@ -451,8 +635,8 @@ class Engine:
             if len(own):
                 entries.append((own, self.pose, self.scan.recording))
             steps, kind = self._newest_recording()
-            flat, notes, item = self.flat, self.notes, self.thing
-        if not entries and not flat and not item:
+            floors, notes, item = list(self.floors), self.notes, self.thing
+        if not entries and not floors and not item:
             raise UserError("There's no map to save yet.")
         arrays = {}
         if item:
@@ -464,22 +648,26 @@ class Engine:
                 arrays[f"record{k}"] = np.frombuffer(cloud.recording_bytes(record), np.uint8)
         if kind in (STEP, SERVO) and steps:
             arrays["steps"] = np.frombuffer(cloud.recording_bytes(steps, kind), np.uint8)
-        if flat:
-            arrays["path"] = np.asarray(flat["path"], np.float32)
-            arrays["cells"] = np.asarray(flat["cells"], np.float32)
-            arrays["open"] = np.asarray(flat["open"], np.float32)
+        for n, floor in enumerate(floors):
+            flat, tag = floor["flat"], f"floor{n}_" if n else ""
+            for name in ("path", "cells", "open", "surface"):
+                arrays[tag + name] = np.asarray(flat[name], np.float32)
             for k, (c, _) in enumerate(flat["scans"]):
-                arrays[f"flat{k}"] = np.asarray(c, np.float32)
+                arrays[f"{tag}flat{k}"] = np.asarray(c, np.float32)
             if flat["turns"]:
-                arrays["walk"] = np.frombuffer(
+                arrays[tag + "walk"] = np.frombuffer(
                     cloud.recording_bytes(flat["turns"], "walk"), np.uint8)
-        meta = {"format": 1, "poses": [p for _, p, _ in entries], "notes": notes,
-                "origins": [o for _, o in flat["scans"]] if flat else []}
+        meta = {"format": 1, "mapper": MAPPER, "poses": [p for _, p, _ in entries],
+                "notes": floors[0]["notes"] if floors else notes,
+                "origins": [o for _, o in floors[0]["flat"]["scans"]] if floors else [],
+                "floors": [{"name": f["name"], "level": f["level"], "pose": f["pose"],
+                            "notes": f["notes"], "origins": [o for _, o in f["flat"]["scans"]]}
+                           for f in floors]}
         out = io.BytesIO()
         np.savez_compressed(out, meta=json.dumps(meta), **arrays)
         return out.getvalue()
 
-    def open_project(self, data):
+    def open_project(self, data, side=None):
         try:
             with np.load(io.BytesIO(data), allow_pickle=False) as f:
                 meta = json.loads(str(f["meta"]))
@@ -489,18 +677,26 @@ class Engine:
                     record = cloud.load_recording(f[f"record{k}"].tobytes())[0] \
                         if f"record{k}" in f.files else []
                     placed.append([c, tuple(float(v) for v in pose), merge.Outline(c), record])
-                flat = None
+                def saved(tag, origins):
+                    def table(name, wide):
+                        return f[tag + name].astype(float).reshape(-1, wide) \
+                            if tag + name in f.files else np.empty((0, wide))
+                    return {"scans": [(table(f"flat{k}", 2), (float(o[0]), float(o[1])))
+                                      for k, o in enumerate(origins)],
+                            "path": table("path", 2), "cells": table("cells", 2),
+                            "open": table("open", 3), "surface": table("surface", 4),
+                            "turns": cloud.load_recording(f[tag + "walk"].tobytes())[0]
+                            if tag + "walk" in f.files else []}
+                floors = []
                 if meta["origins"]:
-                    flat = {"scans": [(f[f"flat{k}"].astype(float).reshape(-1, 2),
-                                       (float(o[0]), float(o[1])))
-                                      for k, o in enumerate(meta["origins"])],
-                            "path": f["path"].astype(float).reshape(-1, 2),
-                            "cells": f["cells"].astype(float).reshape(-1, 2)
-                            if "cells" in f.files else None,
-                            "open": f["open"].astype(float).reshape(-1, 3)
-                            if "open" in f.files else None,
-                            "turns": cloud.load_recording(f["walk"].tobytes())[0]
-                            if "walk" in f.files else []}
+                    listed = meta.get("floors") or [{"name": "Floor 1", "level": 1, "pose": (0, 0, 0),
+                                                     "notes": meta["notes"],
+                                                     "origins": meta["origins"]}]
+                    for n, one in enumerate(listed):
+                        floors.append(self._new_floor(
+                            saved(f"floor{n}_" if n else "", one["origins"]), int(one["level"]),
+                            tuple(float(v) for v in one["pose"]), str(one["name"])[:24],
+                            self._clean_notes(one["notes"])))
                 notes = self._clean_notes(meta["notes"])
                 item = None
                 if "object" in f.files:
@@ -511,13 +707,23 @@ class Engine:
         with self.lock:
             self._idle()
             self.scan, self.placed, self.pose, self.fits = None, placed, HERE, []
-            self.flat, self.notes, self.thing = flat, notes, item
+            old = meta.get("mapper", 0) < MAPPER
+            if side and floors and self.floors:       # as more floors of this building
+                first = len(self.floors)
+                for f in floors:
+                    self._add_floor(f["flat"], self._level(side)["level"], None, f["notes"])
+                self.version += 1
+                self.say("Floor added." if first < len(self.floors) else "Map opened.")
+                new = [k for k, f in enumerate(self.floors) if any(f["flat"] is g["flat"] for g in floors)]
+                if old and self._redraw(new):
+                    self.say("")
+                return
+            self.flat, self.notes, self.thing = None, notes, item
+            self.floors = floors
             self.version += 1
             self.say("Map opened.")
-            if flat and flat["open"] is None and flat["turns"]:
-                # Made by an older version. Draw it again from its readings.
-                self.flat = None
-                self.walk = Walk(turns=flat["turns"])
+            if old:
+                self._redraw(list(range(len(floors))))
 
     def reopen(self):
         try:
@@ -529,7 +735,8 @@ class Engine:
 
     def _autosave(self, now=False):
         """Keep the newest map on disk, a moment after it stops changing."""
-        key = (self.version, json.dumps(self.notes)) if self.remember else None
+        key = (self.version, json.dumps([f["notes"] for f in self.floors] or self._notes)) \
+            if self.remember else None
         if not self.remember or self.busy or key == self.saved_version \
                 or not (self.placed or self.flat or self.thing or self.scan and self.scan.slices):
             return
@@ -662,12 +869,41 @@ class Engine:
             scan.level = settle.level(self.own_cloud())
         return found
 
+    def _refine(self, scan):
+        """Work out exactly how the lidar sat on its stand, from the room's own surfaces."""
+        a = self.adjust
+        tip = getattr(scan, "level", None)
+        tip = np.eye(3) if tip is None else tip
+        first = [a["roll"], 0.0, a["offset"] / 1000, scan.side_mm / 1000, 0.0,
+                 float(np.degrees(-tip[1, 2])), float(np.degrees(tip[0, 2]))]
+        turned = np.ptp([float(np.mean(t)) for t, _ in scan.slices]) if len(scan.slices) > 11 else 0
+        if turned < 60:
+            return None
+        try:
+            found = refine.solve(scan.slices, first, knots=int(min(40, max(14, turned / 11))),
+                                 stiff=0.3 if scan.mode == STEP else 0.6)
+        except (room.RoomError, np.linalg.LinAlgError):
+            return None
+        if not found:
+            return None
+        fix, shift, before, after = found
+        if after > 0.95 * before or abs(fix[1]) > 8 or np.abs(fix[5:]).max() > 8 \
+                or np.abs(shift).max() > 20:
+            return None
+        return fix, shift, (round(float(fix[0]), 1), round(float(fix[2]) * 1000))
+
     # Map ------------------------------------------------------------------
     def own_cloud(self):
         """The newest scan by itself, with the lidar at the origin."""
         if not self.scan:
             return np.empty((0, 3))
         a = self.adjust
+        if getattr(self.scan, "fix", None) is not None:
+            fix = np.array(self.scan.fix)          # with any change made by hand on top
+            fix[0] += a["roll"] - self.scan.found[0]
+            fix[2] += (a["offset"] - self.scan.found[1]) / 1000
+            points = refine.rebuild(self.scan.slices, fix, self.scan.shift, a["near"] / 100)
+            return points * [-1, 1, 1] if a["reverse"] else points
         points = cloud.build_cloud(
             list(self.scan.slices), roll=a["roll"], offset_mm=a["offset"],
             min_mm=a["near"] * 10, side_mm=self.scan.side_mm)
@@ -766,9 +1002,11 @@ class Engine:
                 out.append((merge.place(own, self.pose), self.pose[1:3]))
             return out
 
-    def open_file(self, data, name):
+    def open_file(self, data, name, side=None):
+        if side:
+            self._level(side)                # complains if there's nothing to add to
         if name.lower().endswith(".c1map"):
-            return self.open_project(data)
+            return self.open_project(data, side)
         try:
             turns, kind = cloud.load_recording(data)
         except Exception:  # a damaged or unrelated file can fail in many ways
@@ -780,6 +1018,7 @@ class Engine:
                 return
             if kind == "walk":
                 self._idle()
+                self.walk_as = self._level(side)
                 self.walk = Walk(turns=turns)
                 return
             scan = SavedSteps(turns, name, kind) if kind in (STEP, SERVO) \
@@ -817,6 +1056,10 @@ class Engine:
                     "state": self.watching.state, "saved": not self.watching.source,
                     "elapsed": round(time.monotonic() - self.watching.began, 1)},
                 "canRemove": bool(has_scan or self.placed) and not self.busy,
+                "floors": [{"name": f["name"], "level": f["level"]} for f in self.floors],
+                "floor": self.floor, "storey": self.settings["storey"],
+                "find": self.finder and {"status": self.finder.status,
+                                         "floor": self.finder.floor},
                 "canAdjust": has_scan, "canFill": bool(scan and self.finished and scan.can_fill
                                                           and s is scan.source), "before": bool(self.before), "reopen": self.has_last,
                 "accuracy": self._accuracy(), "phone": self.settings["phone"],
@@ -880,20 +1123,33 @@ class Engine:
                 scans = self.scans()
                 if not scans:
                     raise room.RoomError("Finish a scan first.")
-                flat = self.flat
-                made = room.build_flat(flat["scans"], cells=flat["cells"],
-                                       open_floor=flat["open"], path=flat["path"]) \
-                    if flat else room.build(scans)
-                made["area"] = room.floor_area(made)
-                made["boxes"] = room.wall_boxes(made)
-                if self.flat:
-                    made["path"] = np.round(self.flat["path"][::3], 3).tolist()
+                made = self._solid(self.flat) if self.flat else room.build(scans)
+                if isinstance(made, Exception):
+                    raise made
+                if not self.flat:
+                    made["area"] = room.floor_area(made)
+                    made["boxes"] = room.wall_boxes(made)
             except room.RoomError as e:
                 made = e
             known = self._room = (version, made)
         if isinstance(known[1], Exception):
             raise UserError(str(known[1]))
         return known[1]
+
+    @staticmethod
+    def _solid(flat):
+        """A walk's solid model, worked out once. Returns the error if it can't be."""
+        if "made" not in flat:
+            try:
+                made = room.build_flat(flat["scans"],
+                                       cells=flat["cells"] if len(flat["cells"]) else None,
+                                       open_floor=flat["open"], path=flat["path"])
+                made["area"] = room.floor_area(made)
+                made["boxes"] = room.wall_boxes(made)
+            except room.RoomError as e:
+                made = e
+            flat["made"] = made
+        return flat["made"]
 
     def report(self, choices, picture=None):
         """Make the PDF report. The choices are remembered for next time."""
@@ -950,6 +1206,13 @@ class Engine:
         if kind == "dxf":
             return "floor-plan.dxf", plan.dxf(self.room(), self.settings["units"], items) \
                 .encode("ascii", "replace")
+        if kind == "glb" and len(self.floors) > 1:
+            parts = []
+            for f in self.house():
+                for name, color, tri in room.meshes(f["room"]):
+                    tri = np.column_stack((self._in_house(tri, f["pose"]), tri[:, 2] + f["z"]))
+                    parts.append((f"{f['name']} {name.lower()}", color, tri.astype(np.float32)))
+            return "house.glb", room.glb_bytes(parts)
         if kind == "glb":
             return "room.glb", room.glb_bytes(room.meshes(self.room()))
         if kind == "svg":

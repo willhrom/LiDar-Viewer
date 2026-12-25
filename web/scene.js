@@ -81,34 +81,66 @@ export function setPoints(buffer, refit) {
   clip();
 }
 
+function raise(r, into) {               // the walls, glass, floor and furniture of one room
+  const make = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.85, side: THREE.DoubleSide, ...extra });
+  const wall = make("#e9e6dc");
+  for (const [x1, y1, x2, y2, low, top] of r.boxes) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(Math.hypot(x2 - x1, y2 - y1), 0.1, 1), wall);
+    m.position.set((x1 + x2) / 2, (y1 + y2) / 2, 0); m.userData = { low, top }; m.rotation.z = Math.atan2(y2 - y1, x2 - x1); m.castShadow = m.receiveShadow = true; into.add(m);
+  }
+  for (const o of r.openings) {
+    const [x1, y1, x2, y2] = o.line, m = new THREE.Mesh(new THREE.PlaneGeometry(Math.hypot(x2 - x1, y2 - y1), o.high - o.low), make("#8fd0e6", { transparent: true, opacity: 0.35, roughness: 0.1 }));
+    m.position.set((x1 + x2) / 2, (y1 + y2) / 2, (o.low + o.high) / 2); m.rotation.set(Math.PI / 2, 0, 0); m.rotateY(Math.atan2(y2 - y1, x2 - x1)); into.add(m);
+  }
+  for (const [, edge] of r.outlines) {
+    const f = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(edge.map(p => new THREE.Vector2(...p)))), make("#8f8468", { roughness: 0.75 }));
+    f.position.z = r.floor + 0.002 * into.children.length / 100; f.receiveShadow = true; into.add(f);
+  }
+  if (r.things.length) {
+    const m = new THREE.InstancedMesh(new THREE.BoxGeometry(0.1, 0.1, 1), make("#ffffff"), r.things.length), a = new THREE.Color("#2c6e8f"), b = new THREE.Color("#9fcfca");
+    r.things.forEach(([x, y, top], i) => { const h = top - r.floor; m.setColorAt(i, a.clone().lerp(b, Math.min(1, h / 1.8))); });
+    m.castShadow = m.receiveShadow = true; m.frustumCulled = false; m.userData.things = r.things; into.add(m);
+  }
+}
 export function setRoom(r) {
   room = r; planner.setRoom(r);
   solid.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); }); solid.clear();
   dirty = true;
   if (!r) return;
-  const make = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.85, side: THREE.DoubleSide, ...extra });
-  const wall = make("#e9e6dc");
-  for (const [x1, y1, x2, y2, low, top] of r.boxes) {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(Math.hypot(x2 - x1, y2 - y1), 0.1, 1), wall);
-    m.position.set((x1 + x2) / 2, (y1 + y2) / 2, 0); m.userData = { low, top }; m.rotation.z = Math.atan2(y2 - y1, x2 - x1); m.castShadow = m.receiveShadow = true; solid.add(m);
-  }
-  for (const o of r.openings) {
-    const [x1, y1, x2, y2] = o.line, m = new THREE.Mesh(new THREE.PlaneGeometry(Math.hypot(x2 - x1, y2 - y1), o.high - o.low), make("#8fd0e6", { transparent: true, opacity: 0.35, roughness: 0.1 }));
-    m.position.set((x1 + x2) / 2, (y1 + y2) / 2, (o.low + o.high) / 2); m.rotation.set(Math.PI / 2, 0, 0); m.rotateY(Math.atan2(y2 - y1, x2 - x1)); solid.add(m);
-  }
-  for (const [, edge] of r.outlines) {
-    const f = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(edge.map(p => new THREE.Vector2(...p)))), make("#8f8468", { roughness: 0.75 }));
-    f.position.z = r.floor + 0.002 * solid.children.length / 100; f.receiveShadow = true; solid.add(f);
-  }
-  if (r.things.length) {
-    const m = new THREE.InstancedMesh(new THREE.BoxGeometry(0.1, 0.1, 1), make("#ffffff"), r.things.length), a = new THREE.Color("#2c6e8f"), b = new THREE.Color("#9fcfca");
-    r.things.forEach(([x, y, top], i) => { const h = top - r.floor; m.setColorAt(i, a.clone().lerp(b, Math.min(1, h / 1.8))); });
-    m.castShadow = m.receiveShadow = true; m.frustumCulled = false; m.userData.things = r.things; solid.add(m);
-  }
+  raise(r, solid);
   if (r.flat) { bounds.low = r.floor; bounds.high = r.ceiling; paint.uniforms.from.value = -2; paint.uniforms.to.value = 0.5; }
   sun.position.set(bounds.x - 5, bounds.y - 7, r.ceiling + 9); sun.target.position.set(bounds.x, bounds.y, r.floor);
   const s = bounds.size * 0.85; Object.assign(sun.shadow.camera, { left: -s, right: s, top: s, bottom: -s, near: 1, far: 40 }); sun.shadow.camera.updateProjectionMatrix();
   clip();
+}
+
+// The whole house: every floor's walls, stacked. The floor being shown keeps the origin.
+const house = new THREE.Group(); scene.add(house); let stacked = null;
+export function setHouse(floors, now, cut) {
+  house.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); }); house.clear(); stacked = floors?.length > 1 ? floors : null; dirty = true;
+  if (!stacked) return;
+  const base = floors[now] || floors[0];
+  floors.forEach((f, i) => {
+    const g = new THREE.Group(), last = i === floors.length - 1; raise(f.room, g); g.userData.floor = i;
+    // Leave the ceiling out, and cut the top floor's walls a little so that you can see in.
+    for (const m of g.children) if (m.userData.top !== undefined) { const low = m.userData.low, high = m.userData.top - (last ? 0.16 : 0); m.scale.z = Math.max(0.001, high - low); m.position.z = (low + high) / 2; }
+    g.rotation.z = f.pose[0] * rad; g.position.set(f.pose[1], f.pose[2], f.z); house.add(g);
+  });
+  const a = -base.pose[0] * rad; house.rotation.z = a; house.position.set(-(base.pose[1] * Math.cos(a) - base.pose[2] * Math.sin(a)), -(base.pose[1] * Math.sin(a) + base.pose[2] * Math.cos(a)), -base.z);
+  const top = floors.at(-1).z - base.z + 3; sun.position.z = top + 12; sun.shadow.camera.far = 60; sun.shadow.camera.updateProjectionMatrix();
+}
+export const lookAtHouse = () => { if (!stacked) return; const { x, y, size } = bounds, n = stacked.length; setCamera("orbit"); orbit.target.set(x, y, (n - 1) * 1.1); eye.position.set(x - size * 0.75, y - size * 1.25, size * 0.75 + n * 2.2); orbit.update(); dirty = true; };
+
+// Where the lidar is right now, on the floor being shown: [x, y, heading].
+let me = null, seen = null;
+export function setMe(p) { me = p; dirty = true; }
+export function setSeen(bytes) { seen = bytes && new Uint16Array(bytes.buffer, 0, bytes.length >> 1); if (me) dirty = true; }
+function drawMe(c, w, h) {
+  if (!me || !room) return;
+  const [x, y, a] = me, z = Math.min(room.floor + 1, planes[0].constant), at = (px, py) => toScreen(new V(px, py, z), w, h), s = at(x, y); if (s[2] > 1) return;
+  if (seen && mode === "plan") { c.beginPath(); c.moveTo(s[0], s[1]); for (let i = 0; i < seen.length; i += 2) { const b = a - seen[i] / 64 * rad, d = seen[i + 1] / 1000; const q = at(x + Math.cos(b) * d, y + Math.sin(b) * d); c.lineTo(q[0], q[1]); } c.closePath(); c.fillStyle = "#ff7db426"; c.fill(); }
+  const tip = at(x + Math.cos(a) * 0.55, y + Math.sin(a) * 0.55), l = at(x + Math.cos(a + 2.5) * 0.4, y + Math.sin(a + 2.5) * 0.4), r = at(x + Math.cos(a - 2.5) * 0.4, y + Math.sin(a - 2.5) * 0.4);
+  c.fillStyle = "#ff7db4"; c.strokeStyle = "#fff"; c.lineWidth = 2.5; c.lineJoin = "round"; c.beginPath(); c.moveTo(tip[0], tip[1]); c.lineTo(l[0], l[1]); c.lineTo(s[0], s[1]); c.lineTo(r[0], r[1]); c.closePath(); c.stroke(); c.fill();
 }
 
 // A scanned object: a smooth skin over the points, standing on a disc.
@@ -244,13 +276,13 @@ function drawMarks() {
   if (!points) return;
   const ok = s => s[2] > -1 && s[2] < 1;
   const line = (list, close) => { const s = list.map(p => toScreen(p, w, h)); if (!s.every(ok)) return null; c.beginPath(); s.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); if (close) c.closePath(); return s; };
-  if (room && look !== "points" && mode !== "walk") for (const [x1, y1, x2, y2] of room.walls) {
+  if (room && look !== "points" && mode !== "walk" && !stacked) for (const [x1, y1, x2, y2] of room.walls) {
     const size = Math.hypot(x2 - x1, y2 - y1), z = Math.min(room.ceiling, planes[0].constant), a = toScreen(new V(x1, y1, z), w, h), b = toScreen(new V(x2, y2, z), w, h);
     if (size > 0.6 && ok(a) && ok(b) && Math.hypot(a[0] - b[0], a[1] - b[1]) > 60) { c.globalAlpha = 0.92; const t = long(size); c.font = "600 14px Barlow"; tag(c, t, (a[0] + b[0]) / 2 - c.measureText(t).width / 2, (a[1] + b[1]) / 2, "#f2d693"); c.globalAlpha = 1; }
   }
-  if (room?.path && mode !== "walk") { c.strokeStyle = "#ff7db4aa"; c.lineWidth = 2; c.beginPath(); for (const p of room.path) { const s = toScreen(new V(p[0], p[1], 0), w, h); if (ok(s)) c.lineTo(s[0], s[1]); } c.stroke(); }
+  drawMe(c, w, h);
   for (const g of clumps) { const s = toScreen(new V(g.at[0], g.at[1], g.at[5]), w, h); if (ok(s)) tag(c, g.text, s[0] - 20, s[1] - 14, g.color); }
-  if (!room?.path && !thing) places.forEach((p, i) => { const s = toScreen(new V(p[0], p[1], 0), w, h); if (!ok(s) || mode === "walk") return; c.strokeStyle = "#f7f2e4"; c.lineWidth = 2; c.beginPath(); c.arc(s[0], s[1], 7, 0, 7); c.moveTo(s[0] - 11, s[1]); c.lineTo(s[0] + 11, s[1]); c.moveTo(s[0], s[1] - 11); c.lineTo(s[0], s[1] + 11); c.stroke(); });
+  if (!room?.flat && !thing) places.forEach((p, i) => { const s = toScreen(new V(p[0], p[1], 0), w, h); if (!ok(s) || mode === "walk") return; c.strokeStyle = "#f7f2e4"; c.lineWidth = 2; c.beginPath(); c.arc(s[0], s[1], 7, 0, 7); c.moveTo(s[0] - 11, s[1]); c.lineTo(s[0] + 11, s[1]); c.moveTo(s[0], s[1] - 11); c.lineTo(s[0], s[1] + 11); c.stroke(); });
   c.lineWidth = 2.5; c.strokeStyle = c.fillStyle = "#ff7db4";
   const all = [...marks.map(m => [m.points, m]), [hover && tool ? [...picks, hover] : picks, null]];
   for (const [list, m] of all) {
@@ -272,11 +304,11 @@ export function facts() {
   readout(items);
 }
 function render() {
-  const showPoints = look !== "solid" || !room && !thing; if (points) points.visible = showPoints; solid.visible = look !== "points";
+  const showPoints = look !== "solid" || !room && !thing; if (points) points.visible = showPoints && !stacked; solid.visible = look !== "points" && !stacked; house.visible = !!stacked; planner.group.visible = !stacked;
   sun.castShadow = mode !== "plan";
   for (const m of solid.children) if (m.userData.top !== undefined) m.visible = m.userData.shown;
   renderer.setRenderTarget(target); renderer.render(scene, camera); renderer.setRenderTarget(null);
-  finish.uniforms.near.value = camera.near; finish.uniforms.far.value = camera.far; finish.uniforms.flat_.value = camera === above ? 1 : 0; finish.uniforms.strength.value = showPoints ? 1 : 0.3;
+  finish.uniforms.near.value = camera.near; finish.uniforms.far.value = camera.far; finish.uniforms.flat_.value = camera === above ? 1 : 0; finish.uniforms.strength.value = showPoints && !stacked ? 1 : 0.3;
   renderer.render(last, flatCamera);
 }
 let before = 0;

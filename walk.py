@@ -6,6 +6,8 @@ small errors that built up along the way are spread back over the whole path.
 """
 import numpy as np
 
+import track
+
 CELL = 0.05
 SIZE = 960            # cells across the map: 48 m
 KEY_MOVE, KEY_TURN = 0.25, np.radians(12)
@@ -175,15 +177,37 @@ class Grid:
         return value, pose
 
 
+def turned(vectors, angle):
+    c, s = np.cos(angle), np.sin(angle)
+    return vectors @ np.array([[c, s], [-s, c]])
+
+
+def trust(H, start, loose=0.0):
+    """How much to believe a link in each direction, as seen from the pose it starts at."""
+    c, s = np.cos(start[2]), np.sin(start[2])
+    T = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1.0]])
+    known = T @ H @ T.T + np.diag([1.0, 1.0, 10.0]) + loose
+    # However sharp the fit looks, it's no better than 5 mm and 0.15 degrees.
+    return np.linalg.inv(np.linalg.inv(known) + np.diag([2.5e-5, 2.5e-5, 6.8e-6]))
+
+
+STEADY = np.diag([1 / 0.06 ** 2, 1 / 0.06 ** 2, 1 / np.radians(3) ** 2])
+
+
 class Walker:
     def __init__(self):
         self.grid = Grid()
-        self.keys = []         # [(pose, points), ...] at spots along the path
+        # One entry per spot along the path: [pose, points, place in the path, clean
+        # points, points on surfaces, which way those surfaces face].
+        self.keys = []
         self.square = []       # [(wall angle seen from the lidar, how sure), ...] per spot
-        self.links = []        # [(i, j, pose of j seen from i, weight), ...]
+        self.links = []        # [(i, j, pose of j seen from i, how sure), ...]
         self.path = []         # every pose
-        self.speed = np.zeros(3)
+        self.speed = np.zeros(3)   # per second, in the lidar's own directions
         self.pose = np.zeros(3)
+        self.body = np.zeros(72)   # how often something is close by, per 5 degrees
+        self.turns = 0
+        self.near = None       # the surfaces seen lately
         self.lost = 0          # turns in a row that didn't match
         self.loops = 0
         self.last_loop = -99
@@ -192,81 +216,135 @@ class Walker:
         self.version = 0
         self.far = 0.0         # distance walked
 
-    def _points(self, turn, seconds):
-        """Flatten one turn, allowing for movement while it was being measured."""
+    def _read(self, turn):
+        """One turn without the person carrying the lidar: (angles, points, not bleed)."""
         a = np.asarray(turn, float).reshape(-1, 2)
-        a = a[np.argsort(a[:, 0])]
-        good = tidy(a) & (a[:, 1] > 350)        # and not the person carrying it
-        ok = (a[:, 1] > 150) & (a[:, 1] < 11500)
-        a, good = a[ok], good[ok]
+        a = a[np.argsort(a[:, 0], kind="stable")]
+        part = (a[:, 0] // 5).astype(int) % 72
+        close = np.zeros(72)
+        close[part[(a[:, 1] > 50) & (a[:, 1] < 900)]] = 1
+        self.turns += 1
+        self.body += max(1 / (self.turns + 30), 0.01) * (close - self.body)
+        ok = (a[:, 1] > 150) & (a[:, 1] < 11900) \
+            & ~((self.body[part] > 0.55) & (a[:, 1] < 1100))
+        good = (tidy(a) & (a[:, 1] > 350))[ok]
+        a = a[ok]
         t = np.radians(a[:, 0])
-        p = np.column_stack((a[:, 1] * np.cos(t), -a[:, 1] * np.sin(t))) / 1000
-        part = (a[:, 0] / 360 - 1) * seconds   # the turn ends now
-        vx, vy, spin = self.speed
-        c, s = np.cos(self.pose[2]), np.sin(self.pose[2])
-        local = c * vx + s * vy, -s * vx + c * vy
-        q = spin * part
-        return np.column_stack((p[:, 0] * np.cos(q) - p[:, 1] * np.sin(q) + local[0] * part,
-                                p[:, 0] * np.sin(q) + p[:, 1] * np.cos(q) + local[1] * part)), good
+        return a[:, 0], np.column_stack((a[:, 1] * np.cos(t), -a[:, 1] * np.sin(t))) / 1000, good
 
-    def add(self, turn, seconds=0.1):
-        """Take in one lidar turn. Returns True if its position is known."""
-        seconds = min(max(seconds, 0.05), 0.5)
-        ordered, good = self._points(turn, seconds)
-        points = even(ordered, 0.04)
-        clean = ordered[good]
-        if len(points) < 40:
+    @staticmethod
+    def _undo(angles, p, speed, seconds):
+        """Put every reading where it would be if the lidar had stood still at the end."""
+        part = (angles / 360 - 1) * seconds
+        q = speed[2] * part
+        return np.column_stack((p[:, 0] * np.cos(q) - p[:, 1] * np.sin(q) + speed[0] * part,
+                                p[:, 0] * np.sin(q) + p[:, 1] * np.cos(q) + speed[1] * part))
+
+    def _surfaces(self, keys):
+        """The walls that some of the spots saw."""
+        keys = [self.keys[k] for k in keys]
+        return track.Surfaces(
+            np.concatenate([moved(k[4], k[0]) for k in keys]),
+            np.concatenate([turned(k[5], k[0][2]) for k in keys]), keys[-1][0][:2])
+
+    def _seen_lately(self):
+        self.near = self._surfaces(range(max(0, len(self.keys) - 30), len(self.keys)))
+
+    def add(self, turn, seconds=0.1, gap=None):
+        """Take in one lidar turn. Returns True if its position is known.
+
+        seconds: how long the turn took. gap: seconds since the end of the last one.
+        """
+        seconds = min(max(seconds, 0.05), 0.12)
+        gap = min(max(gap or seconds, 0.05), 1.0)
+        angles, raw, good = self._read(turn)
+        if len(raw) < 40:
             self.lost += 1
             return False
-        if not self.keys:
-            self.grid.add(points, 3)
-            self._keep(points, clean)
-            self.path.append(self.pose.copy())
-            return True
-        guess = self.pose + self.speed * seconds
-        score, pose = self.grid.climb(points, guess)
-        if score < 0.62:
-            wide = min(1.0, 0.3 + 0.15 * self.lost)
-            turn_reach = np.radians(min(60, 16 + 8 * self.lost))
-            found, start = self.grid.search(points, guess, wide, turn_reach)
-            again, other = self.grid.climb(points, start)
-            if again > score:
-                score, pose = again, other
-        step = pose - self.pose
-        if np.hypot(step[0], step[1]) > 0.35 + 0.3 * self.lost:
-            # Nobody walks that fast. In a hallway, a turn can match well further along.
-            again, near = self.grid.climb(points, self.pose)
-            step = near - self.pose
-            if np.hypot(step[0], step[1]) > 0.35 + 0.3 * self.lost:
-                again = 0.0
-            score, pose = again, near
-        if score < 0.33:
+        speed = self.speed
+        prior = track.PRIOR / max(1.0, (gap / 0.1) ** 2)
+        for again in range(2):          # the second time, with the speed it really had
+            ordered = self._undo(angles, raw, speed, seconds)
+            facing, known = track.normals(ordered)
+            flat = np.flatnonzero(known & good)
+            _, first = np.unique(np.floor(ordered[flat] / 0.04).astype(np.int64)
+                                 @ np.array([100003, 1]), return_index=True)
+            flat = flat[np.sort(first)]
+            here, faces = ordered[flat], facing[flat]
+            if not self.keys:
+                angle, _ = heading(ordered[good]) if good.sum() > 30 else (0.0, 0.0)
+                self.pose = np.array([0, 0, -np.radians(angle)])
+                points, clean = even(ordered, 0.04), ordered[good]
+                self.grid.add(moved(points, self.pose), 3)
+                self._keep(points, clean, here, faces)
+                self.path.append(self.pose.copy())
+                return True
+            if len(here) < 30:
+                self.lost += 1
+                return False
+            guess = join(self.pose, speed * gap)
+            pose, share, H = track.fit(self.near, here, faces, guess, prior=prior)
+            if share < 0.75:
+                pose, share, H = self._find(even(ordered, 0.04), here, faces, guess, prior,
+                                            (pose, share, H))
+            self.latest = here, faces
+            if share > 0.3:
+                speed = between(self.pose, pose) / gap
+        if share < 0.3:
             self.lost += 1
-            self.speed *= 0.5
+            self.speed = self.speed * 0.5
             return False
+        points, clean = even(ordered, 0.04), ordered[good]
+        step = between(self.pose, pose)
         self.lost = 0
-        step = pose - self.pose
-        step[2] = wrap(step[2])
-        self.speed = 0.4 * self.speed + 0.6 * step / seconds
+        self.speed = 0.3 * self.speed + 0.7 * step / gap
         self.far += float(np.hypot(step[0], step[1]))
         self.pose = pose
         self.path.append(pose.copy())
         gone = between(self.keys[-1][0], pose)
-        if np.hypot(gone[0], gone[1]) > KEY_MOVE or abs(gone[2]) > KEY_TURN:
+        late = len(self.path) - 1 - self.keys[-1][2]
+        if np.hypot(gone[0], gone[1]) > KEY_MOVE or abs(gone[2]) > KEY_TURN \
+                or share < 0.7 and late > 2:
             self.grid.add(moved(points, pose))
-            self.links.append((len(self.keys) - 1, len(self.keys), gone, 1.0))
-            self._keep(points, clean)
+            self.links.append((len(self.keys) - 1, len(self.keys), gone,
+                               trust(H, self.keys[-1][0], STEADY)))
+            self._keep(points, clean, here, faces)
             self._close_loop()
         elif len(self.path) < 15:
             self.grid.add(moved(points, pose))
         self.version += 1
         return True
 
-    def _keep(self, points, clean):
-        """Remember this spot. All points are for matching; the clean ones are for drawing."""
-        self.keys.append([self.pose.copy(), points, len(self.path), clean])
+    def _find(self, points, here, faces, guess, prior, best):
+        """The view changed a lot in one turn. Look around for where that could have been."""
+        def better(start, walls):
+            nonlocal best
+            pose, share, H = track.fit(walls, here, faces, start, gate=0.3, prior=prior * 0.02)
+            step = between(self.pose, pose)
+            # Nobody walks that fast. In a hallway, a turn can match well further along.
+            if np.hypot(step[0], step[1]) < 0.35 + 0.3 * self.lost and share > best[1] + 0.04:
+                best = pose, share, H
+        score, pose = self.grid.climb(points, guess)
+        better(pose, self.near)
+        if best[1] > 0.7:
+            return best
+        walls = self.near
+        if self.lost > 2:
+            places = np.array([k[0][:2] for k in self.keys])
+            gap = np.hypot(*(places - self.pose[:2]).T)
+            walls = self._surfaces(np.sort(np.argsort(gap)[:40]))
+        _, start = self.grid.search(points, guess, min(1.0, 0.3 + 0.15 * self.lost),
+                                    np.radians(min(60, 16 + 8 * self.lost)))
+        better(start, walls)
+        better(self.grid.climb(points, start)[1], walls)
+        return best
+
+    def _keep(self, points, clean, here, faces):
+        """Remember this spot. All points are for searching; the clean ones are for drawing."""
+        self.keys.append([self.pose.copy(), points, len(self.path), clean, here, faces])
         self._show(clean, self.pose)
         self.square.append(heading(clean) if len(clean) > 30 else (0.0, 0.0))
+        self._seen_lately()
 
     def _show(self, clean, pose):
         ij = ((moved(clean, pose) - self.grid.low) / CELL).astype(int)
@@ -293,11 +371,14 @@ class Walker:
         for k in group:
             local.add(moved(self.keys[k][1], self.keys[k][0]), 1.5)
         _, start = local.search(points, pose, 1.0, np.radians(14), 0.1)
-        score, found = local.climb(points, start)
+        _, start = local.climb(points, start)
         self.last_loop = now
-        if score < 0.62:
+        found, share, H = track.fit(self._surfaces(group), *self.keys[now][4:6], start,
+                                    prior=None)
+        if share < 0.6:
             return
-        self.links.append((middle, now, between(self.keys[middle][0], found), 4.0))
+        self.links.append((middle, now, between(self.keys[middle][0], found),
+                           trust(H, self.keys[middle][0])))
         off = between(pose, found)
         self.loops += 1
         if np.hypot(off[0], off[1]) > 0.04 or abs(off[2]) > np.radians(0.6):
@@ -319,30 +400,40 @@ class Walker:
             return None
         return float(h.argmax() + np.average(off[near], weights=sure[near]))
 
+    def _pulls(self, x):
+        """What the links add up to: (matrix, vector) for the next step of _relax."""
+        n = len(x)
+        i, j = np.array([k[0] for k in self.links]), np.array([k[1] for k in self.links])
+        seen = np.array([k[2] for k in self.links])
+        W = np.array([k[3] for k in self.links])
+        c, s = np.cos(x[i, 2]), np.sin(x[i, 2])
+        dx, dy = (x[j, :2] - x[i, :2]).T
+        zero, one = np.zeros(len(i)), np.ones(len(i))
+        e = np.stack((c * dx + s * dy, -s * dx + c * dy, wrap(x[j, 2] - x[i, 2])), 1) - seen
+        e[:, 2] = wrap(e[:, 2])
+        A = np.stack((-c, -s, -s * dx + c * dy, s, -c, -c * dx - s * dy, zero, zero, -one),
+                     1).reshape(-1, 3, 3)
+        B = np.stack((c, s, zero, -s, c, zero, zero, zero, one), 1).reshape(-1, 3, 3)
+        # A match that disagrees with everything else is most likely a wrong match.
+        off = np.einsum("ka,kab,kb->k", e, W, e)
+        W = W * np.where(j - i > 1, 1 / (1 + off / 30.0) ** 2, 1.0)[:, None, None]
+        H, g = np.zeros((3 * n, 3 * n)), np.zeros(3 * n)
+        for p, P in ((i, A), (j, B)):
+            PW = np.einsum("kba,kbc->kac", P, W)
+            np.add.at(g, 3 * p[:, None] + np.arange(3), np.einsum("kab,kb->ka", PW, e))
+            for q, Q in ((i, A), (j, B)):
+                np.add.at(H, (3 * p[:, None, None] + np.arange(3)[None, :, None],
+                              3 * q[:, None, None] + np.arange(3)[None, None, :]), PW @ Q)
+        return H, g
+
     def _relax(self):
         """Adjust every pose so that all links between them agree best."""
         grain = self._grain()
         before = [k[0].copy() for k in self.keys]
         x = np.array(before)
         n = len(x)
-        for _ in range(6):
-            H, g = np.zeros((3 * n, 3 * n)), np.zeros(3 * n)
-            for i, j, seen, weight in self.links:
-                c, s = np.cos(x[i, 2]), np.sin(x[i, 2])
-                dx, dy = x[j, :2] - x[i, :2]
-                e = between(x[i], x[j]) - seen
-                e[2] = wrap(e[2])
-                A = np.array([[-c, -s, -s * dx + c * dy], [s, -c, -c * dx - s * dy],
-                              [0, 0, -1.0]])
-                B = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1.0]])
-                W = np.diag([400.0, 400.0, 3000.0]) * weight
-                a, b = slice(3 * i, 3 * i + 3), slice(3 * j, 3 * j + 3)
-                H[a, a] += A.T @ W @ A
-                H[a, b] += A.T @ W @ B
-                H[b, a] += B.T @ W @ A
-                H[b, b] += B.T @ W @ B
-                g[a] += A.T @ W @ e
-                g[b] += B.T @ W @ e
+        for _ in range(8):
+            H, g = self._pulls(x)
             if grain is not None:
                 # Most walls in a building run in two directions. Pull each spot's heading
                 # so that its walls do too, unless they clearly run some other way.
@@ -350,7 +441,7 @@ class Walker:
                     if sure > 0.45:
                         e = (np.degrees(x[k, 2]) + angle - grain + 45) % 90 - 45
                         if abs(e) < 14:
-                            pull = 900.0 * sure * (1.0 if abs(e) < 8 else 0.4)
+                            pull = 3000.0 * sure * (1.0 if abs(e) < 8 else 0.4)
                             H[3 * k + 2, 3 * k + 2] += pull
                             g[3 * k + 2] += pull * np.radians(e)
             H[:2, :2] += np.eye(2) * 1e9
@@ -375,50 +466,52 @@ class Walker:
     def rebuild(self):
         self.grid = Grid()
         self.shown[:] = 0
-        for pose, points, _, clean in self.keys:
+        for pose, points, _, clean, *_ in self.keys:
             self.grid.add(moved(points, pose))
             self._show(clean, pose)
+        self._seen_lately()
         self.version += 1
 
     def finish(self):
-        """Tidy up: link spots that saw the same walls, then sharpen the whole map."""
-        for reach in (0.6, 0.35, 0.2):
+        """Match every spot against the other visits to the same place, closer each time."""
+        for reach in (0.6, 0.4, 0.25, 0.15, 0.10):
             self._link_neighbors(reach)
             self._relax()
-        for _ in range(3):
-            for k in self.keys:
-                score, pose = self.grid.climb(k[1], k[0], 6)
-                off = between(k[0], pose)
-                if score > 0.5 and np.hypot(off[0], off[1]) < 0.12 and abs(off[2]) < 0.05:
-                    k[0] = pose
-            self.rebuild()
         self._square()
         self._carve()
 
     def _link_neighbors(self, reach):
-        """Match every spot against the spots near it that were visited at other times."""
-        self.links = [k for k in self.links if k[1] - k[0] == 1]
-        places = np.array([k[0][:2] for k in self.keys])
         n = len(self.keys)
-        for now in range(0, n, 1 if n < 300 else 2):
-            near = np.hypot(*(places - places[now]).T)
-            old = np.flatnonzero((near < 3.0) & (np.arange(n) < now - 15))
-            if len(old) < 3:
-                continue
-            old = old[np.argsort(near[old])[:14]]
-            middle = int(old[0])
-            local = Grid(places[middle], 400)
-            for k in old:
-                local.add(moved(self.keys[k][1], self.keys[k][0]), 1.5)
-            points, pose = self.keys[now][1], self.keys[now][0]
-            score, found = local.climb(points, pose)
-            if score < 0.55 and reach > 0.3:
-                _, start = local.search(points, pose, reach, np.radians(10))
-                score, found = local.climb(points, start)
-            off = between(pose, found)
-            if score > 0.55 and np.hypot(off[0], off[1]) < reach + 0.2:
-                self.links.append((middle, now, between(self.keys[middle][0], found),
-                                   2.0 * score))
+        places = np.array([k[0][:2] for k in self.keys])
+        middles = np.arange(3, n, 6)
+        if not len(middles):
+            return
+        walls = {}
+        self.links = [k for k in self.links if k[1] - k[0] == 1]
+        for now in range(n):
+            near = np.hypot(*(places[middles] - places[now]).T)
+            used = []
+            for m in middles[np.argsort(near)][:24]:
+                if len(used) == 3 or np.hypot(*(places[m] - places[now])) > 3.0:
+                    break
+                if abs(m - now) < 22 or any(abs(m - u) < 15 for u in used):
+                    continue
+                used.append(m)
+                if m not in walls:
+                    walls[m] = self._surfaces(range(max(0, m - 7), min(n, m + 8)))
+                pose, here, faces = self.keys[now][0], *self.keys[now][4:6]
+                found, share, H = track.fit(walls[m], here, faces, pose, gate=reach, prior=None)
+                off = between(pose, found)
+                if share < 0.45 or np.hypot(off[0], off[1]) > reach + 0.2:
+                    continue
+                a, b = self.keys[m][0], found
+                if m < now:
+                    self.links.append((int(m), now, between(a, b), trust(H, a)))
+                else:                       # the same link, seen from its other end
+                    T = np.eye(3)
+                    T[:2, 2] = -(a[1] - b[1]), a[0] - b[0]
+                    self.links.append((now, int(m), between(b, a), trust(
+                        np.linalg.inv(T).T @ H @ np.linalg.inv(T), b)))
 
     def _square(self):
         """Turn the map so that most walls run straight across or straight up."""
@@ -450,7 +543,7 @@ class Walker:
             ij = ((p - self.grid.low) / CELL).astype(int)
             ok = ((ij >= 0) & (ij < size)).all(axis=1)
             return ij[ok, 0] * size + ij[ok, 1]
-        for pose, _, _, clean in self.keys:
+        for pose, _, _, clean, *_ in self.keys:
             if not len(clean):
                 continue
             hits[np.unique(cells(moved(clean, pose)))] += 1
@@ -474,6 +567,14 @@ class Walker:
         """The map as points: cells that hold something."""
         i, j = np.nonzero(self.shown >= 2 if self.real is None else self.real)
         return np.column_stack((i, j)) * CELL + self.grid.low + CELL / 2
+
+    def surface(self):
+        """The walls for finding a position later: rows of (x, y, facing x, facing y)."""
+        middle = np.mean([k[0][:2] for k in self.keys], axis=0)
+        s = track.Surfaces(np.concatenate([moved(k[4], k[0]) for k in self.keys]),
+                           np.concatenate([turned(k[5], k[0][2]) for k in self.keys]), middle, 24.0)
+        some = s.count >= 4
+        return np.column_stack((s.mean[some], s.way[some]))
 
     def open_floor(self):
         """Where beams passed, as rows of (x, y, how many turns saw it), in 10 cm squares."""

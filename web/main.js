@@ -3,9 +3,9 @@ import * as map from "./scene.js";
 import * as planner from "./planner.js";
 import * as session from "./session.js";
 import * as walking from "./walkmap.js";
-import { $, app, ask, download, press, send, small, toast, withKey } from "./util.js";
+import { $, app, ask, download, long, parseLength, press, send, small, toast, withKey } from "./util.js";
 
-let view = "live", known = -1, loading = false, scansShown = 0, step = null, tickSound = null, wasLive = false, wasWalking = false, remembered = false, tidy = false, wasTurning = false, wasKind = "";
+let adding = null, housed = "", view = "live", known = -1, loading = false, scansShown = 0, step = null, tickSound = null, wasLive = false, wasWalking = false, remembered = false, tidy = false, wasTurning = false, wasKind = "";
 const button = (id, work) => $(id).onclick = work;
 
 function options(select, list, keep) {
@@ -32,16 +32,18 @@ function apply() {
   $("link").textContent = s.sourceError || (s.source ? on ? `Connected. ${s.source.info}` : "Connecting" : "");
   $("link").classList.toggle("warn", !!s.sourceError);
 
+  floors(s, on); about(s.app);
   const kind = $("mode").value, look = s.watching; $("failed").hidden = !s.failed || !!look; $("objectHelp").hidden = kind !== "object" || !!look; $("stepRow").hidden = kind === "spin" || kind === "object"; $("tableRow").hidden = $("mode").value !== "servo";
   $("fill").hidden = !s.canFill || !!look || !!s.walk; for (const id of ["mode", "step", "table", "passes"]) $(id).disabled = !!scan || !!look;
   $("scan").textContent = !scan ? "Start scan" : scan.state === "recording" ? "Finish" : scan.state === "working" ? "Working" : "Stop";
   $("scan").disabled = scan ? scan.state === "working" || scan.saved : !on;
   const w = s.walk; if (w) { $("scan").disabled = true; walking.load(w); if (!wasWalking) { walking.reset(); if (w.state === "walking") setTimeout(() => setView("walk")); } } if (wasWalking && !w && s.flat) setTimeout(() => { setView("map"); map.setLook("solid"); map.setCamera("plan"); }); wasWalking = !!w;
-  $("walkGo").textContent = w ? w.state === "walking" ? "Finish" : "Drawing the map" : "Start walking"; $("walkGo").disabled = w ? w.state !== "walking" : !on || !!scan; $("walkGo").classList.toggle("main", true);
+  if (!s.flat) adding = null; $("walkFile").hidden = !adding || !!w;
+  $("walkGo").textContent = !w && adding ? `Start walking the floor ${adding}` : w ? w.state === "walking" ? "Finish" : "Drawing the map" : "Start walking"; $("walkGo").disabled = w ? w.state !== "walking" : !on || !!scan; $("walkGo").classList.toggle("main", true);
   $("walkNote").textContent = w ? w.lost ? "Lost its place. Go back to a spot it has already seen, and hold still for a moment." : "" : s.source ? s.note && view === "walk" ? s.note : "" : "Connect the lidar first."; $("walkNote").classList.toggle("warn", !!w?.lost);
   if (look) { $("scan").textContent = look.state === "recording" ? "Finish" : "Working"; $("scan").disabled = look.state !== "recording" || look.saved; }
   $("add").disabled = !!scan || !!w || !!look || s.object || s.flat || !on || !s.scans; $("next").disabled = !!scan || s.fits < 2; $("remove").disabled = !s.canRemove; $("open").disabled = !!scan || !!w || !!look;
-  $("note").textContent = scan ? scan.saved || scan.mode === "servo" ? scan.state === "working" || scan.saved ? "Building the room" : `Slice ${scan.count} of ${scan.total}. Keep the room still.` : "" : s.note;
+  $("note").textContent = scan ? scan.saved || scan.state === "done" || scan.mode === "servo" ? scan.state === "working" || scan.state === "done" || scan.saved ? "Building the room" : `Slice ${scan.count} of ${scan.total}. Keep the room still.` : "" : s.note;
   $("note").classList.toggle("warn", s.warn && !scan);
   document.querySelectorAll(".needsMap").forEach(e => e.hidden = !s.scans || !!scan || !!w || !!look); document.querySelectorAll(".roomOnly").forEach(e => { if (!e.matches(".needsMap") || s.object) e.hidden = s.object; });
   for (const q of ["[data-camera=walk]", "[data-measure=height]", "[data-measure=area]", "#paint option[value=range]", "#paint option[value=scan]"]) document.querySelector(q).hidden = s.object;
@@ -73,7 +75,7 @@ function guide(scan) {
   let title = "One moment", text = "";
   if (scan.state === "waiting" && spin) { title = "Start it spinning"; text = "The chart should show a side view of the room, with a flat floor and ceiling. Turn the lidar slowly counterclockwise, then press Space."; c.textContent = "Start recording"; }
   else if (scan.state === "recording") { title = `${Math.floor(scan.elapsed)} seconds`; text = "Keep pace with the needle. Go a little past one full circle, then press Space. More circles add detail."; c.textContent = "Finish"; dial(scan.elapsed / scan.pace); }
-  else if (scan.state === "working") { title = "Building the room"; text = "Working out how it turned, then straightening the walls."; c.hidden = true; }
+  else if (scan.state === "working" || scan.state === "done") { title = "Building the room"; text = "Working out how the lidar sat and turned, then straightening the walls. This takes a few seconds."; c.hidden = true; }
   else if (!spin) { const wait = scan.state === "waiting"; title = wait ? `Turn to ${scan.target}°` : "Hold still"; text = wait ? `${scan.count} of ${scan.total} done. Let go of the lidar, then press Space.` : "Capturing. Wait for the beep."; c.textContent = "Capture"; c.disabled = !wait; $("redo").disabled = !wait || !scan.count; }
   else c.hidden = true;
   $("guideTitle").textContent = title; $("guideText").textContent = text;
@@ -92,6 +94,31 @@ function dial(circles) {
 }
 function beep() { tickSound ??= new AudioContext(); const o = tickSound.createOscillator(), g = tickSound.createGain(); g.gain.value = 0.1; o.frequency.value = 660; o.connect(g).connect(tickSound.destination); o.start(); o.stop(tickSound.currentTime + 0.12); }
 
+function floors(s, on) {
+  const busy = !!s.scan || !!s.walk || !!s.watching; $("floorBox").hidden = !s.flat || !!s.walk; if (!s.flat) { if (housed) { housed = ""; map.setHouse(null); $("whole").checked = false; } map.setMe(null); return; }
+  const list = JSON.stringify([s.floors, s.floor]);
+  if ($("floors").dataset.list !== list) {
+    $("floors").dataset.list = list; $("floors").innerHTML = s.floors.map(() => "<button></button>").reverse().join("");
+    [...$("floors").children].forEach((b, k) => { const i = s.floors.length - 1 - k; b.textContent = s.floors[i].name; b.ariaPressed = i === s.floor; b.onclick = () => send("/floor", { show: i }); });
+    $("floorName").value = s.floors[s.floor].name; $("nudgeHelp").textContent = `If ${s.floors[s.floor].name} doesn't sit right over the others, move it.`;
+  }
+  $("floorTools").hidden = s.floors.length < 2; if (s.floors.length < 2) $("whole").checked = false; if (document.activeElement !== $("storey")) $("storey").value = long(s.storey);
+  document.querySelectorAll("[data-add]").forEach(b => b.disabled = busy || !!s.find); $("dropFloor").disabled = busy || !!s.find;
+  $("find").disabled = !s.find && (!on || busy); $("find").textContent = s.find ? "Stop showing where I am" : "Show where I am"; $("find").ariaPressed = !!s.find;
+  const t = !s.find ? on ? "" : "Connect the lidar to see yourself on this map." : s.find.status === "found" ? `You're on ${s.floors[s.find.floor]?.name || "the map"}.` : s.find.status === "lost" ? "Lost sight of the map. Keep walking, slowly." : "Looking for you. Hold the lidar flat and walk a few steps.";
+  $("findText").hidden = !t; $("findText").textContent = t; if (!s.find) map.setMe(null);
+}
+async function house(s) {                  // stack the floors, or put them away again
+  const want = $("whole").checked && s.floors.length > 1 ? s.map + ":" + s.floor : ""; if (want === housed) return;
+  const first = !housed; housed = want; if (!want) return map.setHouse(null);
+  try { const all = await (await ask("/house")).json(); if (housed === want) { map.setHouse(all, s.floor); if (first) map.lookAtHouse(); } } catch (e) { toast(e.message); }
+}
+function about(a) {
+  const text = a.leaving ? "Starting the new version. This window will close." : a.status === "downloading" ? `Downloading, ${Math.round(a.progress * 100)}%` : a.status === "failed" ? "The update didn't download. Check your internet connection." : a.update ? `Version ${a.update} is ready.` : a.canInstall ? "Install C1 Viewer to get a Start menu icon and updates." : "";
+  $("appBox").hidden = !text; $("appText").textContent = text; $("appGo").hidden = a.leaving || a.status === "downloading"; $("appGo").textContent = a.status === "failed" ? "Try again" : a.update ? "Update and restart" : "Install";
+  $("appGo").onclick = () => send(a.update ? "/update" : "/install"); $("appGo").disabled = !!(app.state.scan || app.state.walk || app.state.watching); if (a.leaving) setTimeout(() => window.close(), 700);
+}
+
 async function load(s) {
   if (loading || s.map === known || s.scan && s.scan.mode === "spin") return;
   loading = true;
@@ -105,7 +132,7 @@ async function load(s) {
       map.setNotes(await (await ask("/notes")).json());
       if (item) { $("top").value = 1000; $("bottom").value = 0; map.clip(); } else if (more && s.scans) map.hideCeiling(); scansShown = s.scans; $("paint").options[3].hidden = true; if ($("paint").value === "change") $("paint").value = "height"; map.setPaint();
     }
-    known = version; if (tidy && document.querySelector("[data-look=points]").ariaPressed === "true") press($("look"), "look", s.object || s.flat ? "points" : "clean");
+    house(s); known = version; if (tidy && document.querySelector("[data-look=points]").ariaPressed === "true") press($("look"), "look", s.object || s.flat ? "points" : "clean");
     document.querySelector("[data-look=clean]").disabled = s.object || s.flat;
   } catch (e) { toast(e.message); known = version; }
   loading = false; map.wake(); if (app.state.map !== known) load(app.state);
@@ -136,7 +163,16 @@ button("connect", () => app.state.source ? send("/disconnect") : send("/connect"
 button("refresh", () => send("/refresh")); button("fill", () => send("/fill")); button("next", () => send("/next")); button("remove", () => send("/remove")); button("redo", () => send("/redo"));
 button("capture", e => { e.target.blur(); send(app.state.watching ? "/stop" : "/capture"); }); button("clear", () => map.clearMarks()); button("picture", () => map.picture());
 button("scan", e => { e.target.blur(); app.state.scan || app.state.watching ? send("/stop") : start(false); }); button("add", e => { e.target.blur(); start(true); });
-button("walkGo", e => { e.target.blur(); if (app.state.walk) return send("/walked"); if (app.state.scans && !confirm("Start a new map by walking? This clears the one you have. Save it first to keep it.")) return; send("/walk"); });
+button("walkGo", e => { e.target.blur(); if (app.state.walk) return send("/walked"); if (adding) { send("/walk", { side: adding }); adding = null; return; } if (app.state.scans && !confirm("Start a new map by walking? This clears the one you have. Save it first to keep it.")) return; send("/walk"); });
+document.querySelectorAll("[data-add]").forEach(b => b.onclick = () => { adding = b.dataset.add; setView("walk"); });
+button("walkFile", () => $("floorFile").click());
+$("floorFile").onchange = async () => { const f = $("floorFile").files[0], side = adding; $("floorFile").value = ""; if (!f || !side) return; adding = null; try { await ask(`/open?name=${encodeURIComponent(f.name)}&side=${side}`, f, true); setView("map"); } catch (e) { toast(e.message); } };
+$("whole").onchange = () => { if ($("whole").checked && $("look").querySelector("[data-look=solid]").ariaPressed !== "true") map.setLook("solid"); house(app.state); };
+$("floorName").onchange = () => send("/floor", { name: $("floorName").value });
+$("storey").onchange = () => { const v = parseLength($("storey").value); $("storey").blur(); if (v > 0) send("/floor", { height: v }); else toast("Type the height like 9' or 2.7 m."); };
+document.querySelectorAll("[data-nudge]").forEach(b => b.onclick = () => send("/floor", { move: b.dataset.nudge.split(",").map(v => v * 0.1) }));
+button("turnFloor", () => send("/floor", { turn: 90 })); button("dropFloor", () => { if (confirm("Remove this floor from the house? Save the map first to keep it.")) send("/floor", { remove: true }); });
+button("find", () => { if (!app.state.find) { map.setCamera("plan"); map.setLook("solid"); $("whole").checked = false; house(app.state); } send("/find"); });
 button("reopen", () => send("/reopen")); button("before", () => send("/before")); button("compare", showChanges); button("uncheck", () => send("/uncheck"));
 button("report", async e => {
   const b = e.target; b.disabled = true; b.textContent = "Making the report";
@@ -163,7 +199,8 @@ addEventListener("keydown", e => {        // the space bar works the guide, once
 
 const events = new EventSource(withKey("/events"));
 events.addEventListener("state", e => { app.state = JSON.parse(e.data); apply(); });
-events.addEventListener("turn", e => { const b = Uint8Array.from(atob(e.data), c => c.charCodeAt(0)); session.record(b); if (!session.replaying()) live.take(b); if (app.state?.walk) walking.take(b); });
+events.addEventListener("turn", e => { const b = Uint8Array.from(atob(e.data), c => c.charCodeAt(0)); session.record(b); if (!session.replaying()) live.take(b); if (app.state?.walk) walking.take(b); if (app.state?.find) map.setSeen(b); });
+events.addEventListener("here", e => { const p = JSON.parse(e.data); map.setMe(p && p[0] === app.state?.floor ? p.slice(1) : null); });
 events.onerror = () => toast("Lost touch with the app. If this stays, close this window and open C1 Viewer again.");
 live.setup(); map.setup(n => ask("/notes", n).catch(e => toast(e.message))); planner.label(); map.setPaint(); map.setLook("points"); map.setCamera("orbit"); setView("live");
 let striped = 0;

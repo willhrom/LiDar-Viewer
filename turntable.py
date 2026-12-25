@@ -246,7 +246,7 @@ class Scan:
                 if self._stop.wait(self.SETTLE):
                     return
                 self.state = "scanning"
-                points = self._fresh_turn()
+                points = self._fresh_turn(2)
                 if points is None:
                     return
                 self.slices.append((angle, points))

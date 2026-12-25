@@ -1,6 +1,7 @@
 // The live range chart: beams, alarm, movement and statistics.
 import * as session from "./session.js";
 import * as zones from "./watch.js";
+import { Motion } from "./motion.js";
 import { $, app, download, fit, long, parseLength, readout, send, small, speed, toast } from "./util.js";
 
 const COLORS = ["#a3195b", "#b06a00", "#1c6f8c"], GLOWS = ["#ff7db4", "#ffc05c", "#6fd3ee"];
@@ -9,11 +10,11 @@ const wrap = d => ((d + 540) % 360) - 180, rad = Math.PI / 180;
 const median = v => { const s = [...v].sort((a, b) => a - b); return s.length ? s[s.length >> 1] : NaN; };
 
 let turns = [], now = null, frozen = false, reach = 4, dirty = true, beams = [], auto = true;
-let still = null, clear = null, learning = null, movers = [], nextMover = 1, beepAt = 0, sound = null;
+let motion = new Motion(), beepAt = 0, sound = null;
 export const isFrozen = () => frozen;
 
 export function reset() { turns = []; now = null; frozen = false; auto = true; $("freeze").textContent = "Freeze"; forget(); dirty = true; }
-function forget() { still = null; learning = []; movers = []; zones.forget(); }
+function forget() { motion = new Motion(); zones.forget(); }
 
 function across(turn, bearing, width = 0.8) {   // the distance in one direction
   const d = [];
@@ -51,54 +52,11 @@ function stats(b) {
     low: Math.min(...v), high: Math.max(...v), rate: bottom > 1e-6 ? (recent.length * sxy - sx * sy) / bottom : 0 };
 }
 
-// Movement: learn how far each direction normally reaches, then flag anything nearer.
 function watch(t) {
   if (!$("motion").checked) return;
-  if (!still) {
-    learning.push(t);
-    if (learning.length >= 25) {
-      still = new Float32Array(360).fill(NaN);
-      const bins = Array.from({ length: 360 }, () => []);
-      for (const turn of learning) for (let i = 0; i < turn.n; i++) bins[Math.floor(turn.a[i]) % 360].push(turn.d[i]);
-      bins.forEach((b, i) => { if (b.length > 5) still[i] = b.sort((x, y) => x - y)[Math.floor(b.length * 0.25)]; });
-      learning = []; clear = new Uint8Array(360);
-    }
-    return;
-  }
-  // Someone who stood still while it was learning becomes part of the room. Once they
-  // leave, that direction keeps reading farther, so believe it after two seconds.
-  const nearest = new Float32Array(360).fill(Infinity);
-  for (let i = 0; i < t.n; i++) { const b = Math.floor(t.a[i]) % 360; nearest[b] = Math.min(nearest[b], t.d[i]); }
-  for (let b = 0; b < 360; b++) if (isFinite(nearest[b])) {
-    clear[b] = !(nearest[b] <= still[b] + 0.25) ? clear[b] + 1 : 0; if (clear[b] > 20) { still[b] = nearest[b]; clear[b] = 0; }
-  }
-  const hits = [];
-  for (let i = 0; i < t.n; i++) {
-    const b = Math.floor(t.a[i]) % 360, usual = Math.min(...[-1, 0, 1].map(k => still[(b + k + 360) % 360]).filter(isFinite));
-    if (isFinite(usual) && t.d[i] < usual - Math.max(0.12, usual * 0.03)) hits.push([t.d[i] * Math.sin(t.a[i] * rad), t.d[i] * Math.cos(t.a[i] * rad)]);
-  }
-  const groups = [];
-  for (const h of hits) {
-    const near = groups.filter(g => g.some(p => Math.hypot(p[0] - h[0], p[1] - h[1]) < 0.3));
-    const joined = [h, ...near.flat()];
-    for (const g of near) groups.splice(groups.indexOf(g), 1);
-    groups.push(joined);
-  }
-  const seen = groups.filter(g => g.length >= 3).map(g => ({ x: g.reduce((s, p) => s + p[0], 0) / g.length, y: g.reduce((s, p) => s + p[1], 0) / g.length }));
-  for (const m of movers) m.found = false;
-  for (const s of seen) {
-    let best = null, gap = 0.7;
-    for (const m of movers) { const d = Math.hypot(m.x - s.x, m.y - s.y); if (!m.found && d < gap) { gap = d; best = m; } }
-    if (!best) { best = { id: nextMover++, trail: [], vx: 0, vy: 0, x: s.x, y: s.y, at: t.at, count: 0 }; movers.push(best); }
-    const dt = Math.max(0.03, (t.at - best.at) / 1000);
-    if (best.count) { best.vx += ((s.x - best.x) / dt - best.vx) * 0.25; best.vy += ((s.y - best.y) / dt - best.vy) * 0.25; }
-    Object.assign(best, { x: s.x, y: s.y, at: t.at, found: true, count: best.count + 1 });
-    best.trail.push([s.x, s.y]); if (best.trail.length > 60) best.trail.shift();
-  }
-  movers = movers.filter(m => t.at - m.at < 900);
-  zones.follow(shownMovers(), t.at);
+  motion.take(t); zones.follow(shownMovers(), t.at);
 }
-const shownMovers = () => movers.filter(m => m.count > 3);
+const shownMovers = () => motion.moving();
 
 function alarm(t) {
   const limit = +$("alarmAt").value, d = t.d[t.near];
@@ -223,8 +181,8 @@ function panel() {
   });
   const n = shownMovers().length;
   $("motionText").hidden = $("relearn").hidden = !$("motion").checked;
-  $("motionText").textContent = !still ? "Learning the empty room. Keep still for a moment." : n ? `Tracking ${n} moving ${n === 1 ? "thing" : "things"}.` : "Nothing is moving.";
-  $("relearn").disabled = !still; $("csv").disabled = !now; $("freeze").disabled = !now;
+  $("motionText").textContent = motion.state === "carried" ? "The lidar itself is moving. Set it down to track movement." : motion.state === "learning" ? "Learning the empty room. Keep still for a moment." : n ? `Tracking ${n} moving ${n === 1 ? "thing" : "things"}.` : "Nothing is moving.";
+  $("relearn").disabled = motion.state !== "watching"; $("csv").disabled = !now; $("freeze").disabled = !now;
 }
 export function stripe() {
   if (!now || !app.state?.source && !session.replaying()) return readout([]);

@@ -4,13 +4,15 @@ A Windows app for the Slamtec RPLIDAR C1: a live range finder, and a 3D room map
 
 ## Get the app
 
-1. Open the **Actions** tab and choose the newest **Build Windows app** run.
-2. When it has a green tick, download **C1Viewer-windows** under **Artifacts**.
-3. Unzip it and run `C1Viewer.exe`. It opens in a window drawn by Microsoft Edge or Chrome.
+1. Open **Releases** on the right side of the project page and download **C1Viewer.exe**.
+2. Open it and click **Install** at the top left. That adds it to the Start menu and the desktop.
 
-The app isn't code-signed, so Windows may show a SmartScreen warning the first time. The window
-talks only to the app on your own computer. Nothing is sent to the internet unless you set up
-phone alerts.
+After that it looks for a newer version by itself and offers **Update and restart**. To remove it, use
+**Settings > Apps** in Windows. Your maps stay in `%LOCALAPPDATA%\C1Viewer`.
+
+The app isn't code-signed, so Windows may show a SmartScreen warning the first time. The window is
+drawn by Microsoft Edge or Chrome and talks only to the app on your own computer. The app uses the
+internet to check GitHub for updates, and for phone alerts if you set them up. Scans are never sent.
 
 If no port appears, install the CP210x driver from https://waveshare.com/wiki/RPLIDAR_C1 and look
 again. Choose **Demo room** to try the app without a lidar.
@@ -50,7 +52,8 @@ automatically: **Open the last map** brings it back after a restart.
 
 **Tools**: orbit, plan view or walk through it. Measure distance, height, angle and area. Hide the
 ceiling or floor with the sliders. **Points** shows every reading. **Clean** drops
-stray dots, flattens surfaces and evens out the spacing. **Solid** draws walls and furniture.
+stray dots, flattens surfaces and evens out the spacing. **Solid** draws walls and furniture. A walk is drawn as a plain
+floor plan, without furniture.
 
 **Furniture planner**: place real-size furniture, drag it around, and see whether it fits.
 **R** turns it and **Delete** removes it.
@@ -105,10 +108,21 @@ Maps a whole floor while you carry the lidar, plugged into a laptop.
 If it loses its place, go back to a spot it has already seen and wait a moment. A walk only
 measures at one height, so wall heights are assumed to be 8 feet.
 
+It ignores the person carrying the lidar, who should stay behind it: keep the arrow pointing the way
+you walk. Go through doorways slowly, and pause for a second after picking it up.
+
 When it draws the map, it lines the walls up square and erases anything a beam later passed through:
 people, you, and the smear that shows up behind edges. The floor stops at the walls. A row of windows
 or posts in line with an outside wall is drawn as wall, unless you walked through it. A slanted wall is kept only if it is long and
 solid. Maps saved by older versions are drawn again when you open them.
+
+**Floors**: with a finished walk open, click **Add floor above** or **Add floor below** and walk that
+floor too, or use a saved walk. The app lines it up with the others. **Show the whole house** stacks
+them, and **Edit this floor** renames, moves or turns one. **Solid model** saves the whole house.
+
+**Show where I am** finds the lidar on a finished map and follows it as you carry it, on any floor.
+Hold it flat, at about the height it was mapped at, and take a few steps. Rooms that look alike take a
+little longer to tell apart.
 
 ## 3D room scan with an Arduino and servo
 
@@ -135,7 +149,9 @@ Leave enough slack in the lidar's cable for half a turn.
 **Scanning**: connect the lidar, open **3D map**, pick the Arduino's port and click
 **Start scan**. Keep hands and cables clear, because the servo can jump when it first moves.
 
-Which way is up, and how far the servo really turned, are worked out from the room itself. Small
+When a 3D scan ends, the app works out how the lidar really sat on its stand: how far it leans, how far
+it is off the turning axis, and where the turning was uneven. It uses the ceiling, floor and walls as
+its ruler, so it works best where a good part of them is in view. Small
 servos often stop short of 180 degrees, which leaves a wedge of the room missing. To fill it in,
 turn the whole stand a quarter turn and use **Add another**. The two scans are lined up for you.
 
@@ -148,6 +164,9 @@ first one. The Arduino sketch doesn't need to change.
 
     python -m pip install -r requirements.txt
     python app.py
+
+To publish an update, raise `VERSION` in `app.py` and push. GitHub builds and tests it, then releases it,
+and installed apps offer it.
 
 `page.py` holds the packed window. To change the window, edit the files in `web/`, then run
 `npm install` and `npm run build` there. It uses three.js (MIT) and the Barlow typeface (OFL).

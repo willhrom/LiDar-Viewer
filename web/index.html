@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>C1 Viewer {{version}}</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%2312304a'/%3E%3Cpath d='M16 16L26 7' stroke='%23ff7db4' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%239ad6b0' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="icon" type="image/png" sizes="256x256" href="/*icon*/">
 <style>/*css*/</style>
 </head>
 <body data-view="live">
@@ -15,6 +15,8 @@
       <button data-units="ft">ft</button><button data-units="m">m</button>
     </div>
   </header>
+
+  <section id="appBox" hidden><p id="appText"></p><button id="appGo" class="main"></button></section>
 
   <section class="connection">
     <label for="port">Lidar</label>
@@ -106,6 +108,24 @@
       <div class="row"><button id="next">Try next fit</button><button id="remove">Remove last</button></div>
       <button id="open">Open map or recordings</button><input type="file" id="files" accept=".c1map,.npz" multiple hidden>
     </section>
+    <section id="floorBox" hidden>
+      <h2>Floors</h2>
+      <div id="floors" role="group" aria-label="Floor to show"></div>
+      <div class="row"><button data-add="above">Add floor above</button><button data-add="below">Add floor below</button></div>
+      <input type="file" id="floorFile" accept=".c1map,.npz" hidden>
+      <div id="floorTools" hidden>
+        <label class="check"><input type="checkbox" id="whole"><span>Show the whole house</span></label>
+        <details><summary>Edit this floor</summary>
+          <div class="field wide"><label for="floorName">Name</label><input type="text" id="floorName" maxlength="24"></div>
+          <div class="field wide"><label for="storey">Height between floors</label><input type="text" id="storey"></div>
+          <p class="help" id="nudgeHelp">If this floor doesn't sit right over the others, move it.</p>
+          <div class="nudge"><button data-nudge="-1,0" aria-label="Move left">Left</button><button data-nudge="1,0" aria-label="Move right">Right</button><button data-nudge="0,1" aria-label="Move up on the plan">Up</button><button data-nudge="0,-1" aria-label="Move down on the plan">Down</button></div>
+          <div class="row"><button id="turnFloor">Turn a quarter</button><button id="dropFloor">Remove floor</button></div>
+        </details>
+      </div>
+      <button id="find">Show where I am</button>
+      <p class="help" id="findText" role="status" hidden></p>
+    </section>
     <section class="needsMap">
       <h2>Look</h2>
       <div class="switch" id="look" role="group" aria-label="Show">
@@ -165,6 +185,7 @@
       <p class="help">Carry the lidar flat, the right way up, at about waist or chest height. Walk slowly through each room and turn gently. Finish where you started.</p>
       <button id="walkGo" class="main">Start walking</button>
       <p id="walkNote" role="status" class="help"></p>
+      <button id="walkFile" hidden>Use a saved walk instead</button>
     </section>
     <section><p class="help">The lidar has to stay plugged into this computer, so carry a laptop with it. Your body will block part of its view, which is fine. Keeping it level matters more: a tilted lidar sees the floor instead of the walls.</p></section>
   </div>

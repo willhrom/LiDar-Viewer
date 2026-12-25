@@ -74,3 +74,10 @@ body[data-stage=map] #chart { display: none; }
 section details { border: 0; padding: 0; } #ownSize, #itemTools, #replayRow { display: grid; gap: 8px; } #seek { width: 100%; accent-color: var(--ink); }
 #empty button { pointer-events: auto; justify-self: center; width: auto; padding: 0 18px; margin-top: 10px; color: var(--ink); }
 #tableRow select + label { display: block; margin-top: 10px; }
+
+#appBox { background: var(--sand); border: 0; padding-block: 12px 14px; font-size: 14px; }
+#floors { display: grid; gap: 1px; background: var(--line); border: 1px solid var(--ink); border-radius: 3px; overflow: hidden; }
+#floors button { border: 0; border-radius: 0; text-align: left; } #floors button[aria-pressed=true] { background: var(--ink); color: #fff; font-weight: 600; }
+#floorTools, #floorTools details { display: grid; gap: 8px; } #floorTools details { padding: 0; border: 0; } #floorTools details > * + * { margin-top: 8px; }
+.field.wide { grid-template-columns: 1fr 130px; } .nudge { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; } .nudge button { padding: 0 4px; }
+#find[aria-pressed=true] { background: var(--mark); }

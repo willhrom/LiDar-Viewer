@@ -1,5 +1,10 @@
+import hashlib
+import io
+import os
+import tempfile
 import time
 import unittest
+from unittest import mock
 
 from cloud import build_cloud
 from lidar import DemoLidar, parse_nodes
@@ -8,7 +13,9 @@ import numpy as np
 import clean
 import cloud
 import engine
+import locate
 import merge
+import refine
 import report
 import room
 import settle
@@ -16,6 +23,7 @@ import home
 import spin
 import thing
 import turntable
+import updates
 import walk
 from turntable import STEP, Scan
 
@@ -177,6 +185,20 @@ class WalkTest(unittest.TestCase):
         for x1, y1, x2, y2 in r["walls"]:
             self.assertLess(min(abs(x2 - x1), abs(y2 - y1)), 0.05)
         self.assertEqual(r["openings"], [])     # and no doors are guessed
+
+    def test_the_person_carrying_it_does_not_hold_the_map_back(self):
+        rng = np.random.default_rng(4)
+        walker, t, truth = walk.Walker(), 0.0, []
+        while t < home.SECONDS:
+            t += 0.1
+            turn = [(a, 450.0 + 30 * np.sin(a / 9)) if 150 < a < 225 else (a, d)
+                    for a, d in home.turn(t - 0.1, t, noise=0.005, rng=rng)]
+            self.assertTrue(walker.add(turn))
+            truth.append([float(v) for v in home.pose(t)])
+        walker.finish()
+        path = np.array([walk.between(walker.path[0], p) for p in walker.path])
+        real = np.array([walk.between(np.array(truth[0]), np.array(p)) for p in truth])
+        self.assertLess(np.hypot(*(path - real)[:, :2].T).max(), 0.2)
 
     def test_light_through_a_wall_of_windows_is_not_floor(self):
         # A 5 x 6 m room. Its right side is posts at x = 5 with open gaps, and the lidar
@@ -358,6 +380,112 @@ class SecondPassTest(unittest.TestCase):
         finally:
             turntable.Scan.SETTLE = was
             app.close()
+
+
+class RefineTest(unittest.TestCase):
+    def test_finds_how_the_lidar_leans(self):
+        # The demo room, seen by a lidar that leans 2 degrees and sits 3 cm off the axis.
+        true, rng = np.array([91, 2.0, 0.03, 0.01, 0, 1.0, -0.5]), np.random.default_rng(2)
+        angles, low, high = np.arange(500) * 0.72, np.array([-3, -2, -1.2]), np.array([3, 2, 1.4])
+        slices = []
+        for turn in np.arange(0, 180, 2.0):
+            start, end = (refine.place(true, np.full(500, turn), angles, np.full(500, d))
+                          for d in (0.0, 1.0))
+            way = end - start
+            far = np.maximum((low - start) / way, (high - start) / way).min(axis=1)
+            slices.append((float(turn), list(zip(angles, far * 1000 + rng.normal(0, 4, 500)))))
+        fix, shift, before, after = refine.solve(slices, [90, 0, 0, 0, 0, 0, 0], 14)
+        self.assertLess(after, 0.4 * before)
+        for found, real, near in zip(fix, true, (0.1, 0.2, 0.006, 0.006)):
+            self.assertAlmostEqual(found, real, delta=near)
+        p = refine.rebuild(slices, fix, shift)
+        above = p[(p[:, 2] > 1) & (np.hypot(p[:, 0], p[:, 1]) < 1.8)]
+        self.assertLess(above[:, 2].std(), 0.008)       # a flat ceiling
+
+
+class HouseTest(unittest.TestCase):
+    """One walk through the demo home, used as a map, a second floor and a place to be."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.default_rng(5)
+        cls.turns = [(t, t + 0.1, home.turn(t, t + 0.1, rng=rng))
+                     for t in np.arange(0, home.SECONDS, 0.1)]
+        cls.file = cloud.recording_bytes(cls.turns, "walk")
+
+    def test_floors_are_stacked_saved_and_removed(self):
+        app = engine.Engine(remember=False)
+
+        def wait():
+            while app.state()["walk"]:
+                time.sleep(0.05)
+        try:
+            with self.assertRaises(engine.UserError):
+                app.open_file(self.file, "walk.npz", "above")
+            app.open_file(self.file, "walk.npz")
+            wait()
+            app.open_file(self.file, "walk.npz", "above")
+            wait()
+            app.change_floor({"name": "Upstairs"})
+            app.change_floor({"height": 3})
+            self.assertEqual([f["name"] for f in app.state()["floors"]], ["Floor 1", "Upstairs"])
+            pose = app.floors[1]["pose"]
+            self.assertAlmostEqual(np.hypot(pose[1], pose[2]), 0, delta=0.25)
+            self.assertEqual([f["z"] for f in app.house()], [0, 3])
+            self.assertEqual(app.room()["things"], [])
+            app.open_project(app.project())
+            self.assertEqual([f["name"] for f in app.state()["floors"]], ["Floor 1", "Upstairs"])
+            self.assertEqual(app.export("glb")[0], "house.glb")
+            middle = app._in_house(app.flat["cells"], app.floors[0]["pose"]).mean(axis=0)
+            app.change_floor({"turn": 90})
+            np.testing.assert_allclose(
+                app._in_house(app.flat["cells"], app.floors[0]["pose"]).mean(axis=0), middle, atol=0.01)
+            app.change_floor({"remove": True})
+            self.assertEqual(len(app.floors), 1)
+        finally:
+            app.close()
+
+    def test_finds_itself_on_a_map(self):
+        walker = walk.Walker()
+        for start, end, points in self.turns:
+            walker.add(points, end - start)
+        walker.finish()
+        rng = np.random.default_rng(6)
+        # The right floor is the second one. The first is the same home, mirrored.
+        surface = walker.surface()
+        finder = locate.Finder([surface * [-1, 1, -1, 1], surface])
+        for t in np.arange(10, 25, 0.1):
+            finder.take(t, t + 0.1, home.turn(t, t + 0.1, rng=rng))
+        self.assertEqual(finder.status, "found")
+        floor, x, y, _ = finder.where()
+        self.assertEqual(floor, 1)
+        mark = int(round(25 / 0.1)) - 1                  # the same moment of the first walk
+        self.assertLess(np.hypot(x - walker.path[mark][0], y - walker.path[mark][1]), 0.15)
+
+
+class UpdateTest(unittest.TestCase):
+    def test_only_takes_a_newer_and_untouched_release(self):
+        self.assertTrue(updates.newer("v5.10", "5.9"))
+        self.assertFalse(updates.newer("v5.0", "5.0"))
+        self.assertFalse(updates.newer("nightly", "5.0"))
+        data = b"MZ" + b"new" * 1000
+        asset = {"name": "C1Viewer.exe", "size": len(data),
+                 "browser_download_url": updates.FILES + "v9.0/C1Viewer.exe",
+                 "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+        with tempfile.TemporaryDirectory() as folder:
+            u = updates.Updater("5.0", folder)
+            for wrong in ({"digest": None}, {"browser_download_url": "https://example.com/x"}):
+                u.consider({"tag_name": "v9.0", "assets": [{**asset, **wrong}]})
+                self.assertIsNone(u.found)
+            u.consider({"tag_name": "v9.0", "assets": [asset]})
+            self.assertEqual(u.found[0], "9.0")
+            with mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(data)):
+                with open(u.download(), "rb") as f:
+                    self.assertEqual(f.read(), data)
+            with mock.patch("urllib.request.urlopen", lambda *a, **k: io.BytesIO(data[:-1] + b"!")):
+                with self.assertRaises(ValueError):
+                    u.download()
+            self.assertEqual(os.listdir(folder), [])
 
 
 class CheckTest(unittest.TestCase):

@@ -20,9 +20,10 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import page
-from engine import DEMO, Engine, UserError
+import updates
+from engine import DEMO, Engine, UserError, data_path
 
-VERSION = "4.6"
+VERSION = "5.0"
 BIGGEST_UPLOAD = 200_000_000
 
 
@@ -34,6 +35,7 @@ class Server(ThreadingHTTPServer):
         self.engine = engine
         self.key = secrets.token_urlsafe(24)
         self.address = f"127.0.0.1:{self.server_port}"
+        self.updater = updates.Updater(VERSION, data_path("update"))
         self.windows = 0
         self.last_window = None  # when the last window closed
         self.guard = threading.Lock()
@@ -102,6 +104,8 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(lambda: engine.points("clean" in self.query))
         elif path == "/room":
             self.answer(engine.room)
+        elif path == "/house":
+            self.answer(engine.house)
         elif path == "/walk":
             self.answer(engine.walk_points)
         elif path == "/changes":
@@ -126,7 +130,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         data, engine = self.rfile.read(size), self.server.engine
         if self.parts.path == "/open":
-            self.answer(lambda: engine.open_file(data, self.query.get("name", "That file")))
+            self.answer(lambda: engine.open_file(
+                data, self.query.get("name", "That file"), self.query.get("side")))
             return
         if self.parts.path == "/report":        # JSON size, JSON, then a JPEG of the view
             def make():
@@ -145,13 +150,17 @@ class Handler(BaseHTTPRequestHandler):
             "/capture": lambda q: engine.capture(), "/redo": lambda q: engine.redo(),
             "/stop": lambda q: engine.stop(), "/next": lambda q: engine.next_fit(),
             "/remove": lambda q: engine.remove_last(), "/adjust": engine.set_adjust,
-            "/walk": lambda q: engine.start_walk(), "/walked": lambda q: engine.finish_walk(),
+            "/walk": lambda q: engine.start_walk(q.get("side")),
+            "/floor": engine.change_floor, "/find": lambda q: engine.find(),
+             "/walked": lambda q: engine.finish_walk(),
             "/reopen": lambda q: engine.reopen(), "/before": lambda q: engine.keep_before(),
             "/notes": engine.set_notes, "/phone": lambda q: engine.set_phone(q["topic"]),
             "/check": lambda q: engine.add_check(q["shown"], q["true"]),
             "/uncheck": lambda q: engine.clear_checks(),
             "/alert": lambda q: engine.alert(q["text"], bool(q.get("test"))),
-            "/units": lambda q: engine.set_units(q["units"])}
+            "/units": lambda q: engine.set_units(q["units"]),
+            "/install": lambda q: self.server.updater.install(),
+            "/update": lambda q: self.server.updater.update()}
         if self.parts.path in actions:
             self.answer(lambda: actions[self.parts.path](json.loads(data or b"{}")))
         else:
@@ -168,12 +177,16 @@ class Handler(BaseHTTPRequestHandler):
         with server.guard:
             server.windows += 1
         try:
-            shown, turn, beat = None, 0, time.monotonic()
+            shown, turn, place, beat = None, 0, None, time.monotonic()
             while not server.engine.closing.is_set():
-                state = json.dumps(server.engine.state())
+                state = json.dumps({**server.engine.state(), "app": server.updater.state()})
                 if state != shown:
                     shown = state
                     self.wfile.write(f"event: state\ndata: {state}\n\n".encode())
+                here = server.engine.where()
+                if here != place:
+                    place = here
+                    self.wfile.write(f"event: here\ndata: {json.dumps(here)}\n\n".encode())
                 number, points = server.engine.live()
                 if number and number != turn:
                     turn = number
@@ -246,6 +259,13 @@ def selftest(server):
         time.sleep(0.2)
     if not server.engine.state()["flat"]:
         return False
+    ask("/find", {})
+    end = time.monotonic() + 25
+    while not server.engine.where() and time.monotonic() < end:
+        time.sleep(0.2)
+    if not server.engine.where():
+        return False
+    ask("/find", {})
     ask("/start", {"mode": "object"})
     time.sleep(1)
     ask("/stop", {})
@@ -256,6 +276,10 @@ def selftest(server):
 
 
 def main():
+    if updates.packaged() and ("--install" in sys.argv or "--uninstall" in sys.argv):
+        quiet = "--quiet" in sys.argv
+        sys.exit(updates.install(VERSION, quiet) if "--install" in sys.argv
+                 else updates.uninstall(quiet))
     testing = "--selftest" in sys.argv
     engine = Engine(remember=not testing)
     server = Server(engine)
@@ -273,6 +297,9 @@ def main():
             while True:
                 time.sleep(0.5)
                 now = time.monotonic()
+                if server.updater.leaving:
+                    time.sleep(1)            # long enough for the window to say so
+                    break
                 if server.windows:
                     continue
                 # Allow for a reload, and for a browser that is slow to start.
