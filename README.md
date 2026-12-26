@@ -41,7 +41,12 @@ again. Choose **Demo room** to try the app without a lidar.
    over the center. Leave loose cable for a bit more than one circle.
 2. Open **3D map** and click **Start scan**. The chart should show a side view of the room.
 3. Get it turning slowly counterclockwise, press **Space**, and keep pace with the needle.
-4. Go a little past one full circle and press **Space** again.
+4. Go a little past one full circle and press **Space** again. Two or three slow circles give more
+   slices and finer furniture. One recording can last seven minutes.
+
+It's fine if you push a bit unevenly: the app works out the angle of every slice from the room
+itself. That takes about half a minute. Hand-spun maps saved by an older version are solved again
+when you open them; the file itself only changes if you save.
 
 **Step by step** works with the marks on `angle-guide.pdf` instead of a smooth spin.
 
@@ -52,7 +57,10 @@ automatically: **Open the last map** brings it back after a restart.
 
 **Tools**: orbit, plan view or walk through it. Measure distance, height, angle and area. Hide the
 ceiling or floor with the sliders. **Points** shows every reading. **Clean** drops
-stray dots, flattens surfaces and evens out the spacing. **Solid** draws walls and furniture. A walk is drawn as a plain
+stray dots, flattens surfaces and evens out the spacing. **Solid** draws walls, and furniture
+in the shape the lidar found, down to about 1 cm. A rough version shows first and the fine one
+replaces it after a few seconds. Sides that the lidar couldn't see stay open, so add a scan from
+another spot to fill them. Things that moved, like a ceiling fan, are left out. A walk is drawn as a plain
 floor plan, without furniture.
 
 **Furniture planner**: place real-size furniture, drag it around, and see whether it fits.

@@ -20,6 +20,7 @@ import report
 import room
 import settle
 import home
+import shape
 import spin
 import thing
 import turntable
@@ -401,6 +402,68 @@ class RefineTest(unittest.TestCase):
         p = refine.rebuild(slices, fix, shift)
         above = p[(p[:, 2] > 1) & (np.hypot(p[:, 0], p[:, 1]) < 1.8)]
         self.assertLess(above[:, 2].std(), 0.008)       # a flat ceiling
+
+
+class SharperSpinTest(unittest.TestCase):
+    def test_follows_a_hand_that_pushes_unevenly(self):
+        real = lambda t: 9 * t + 9 * np.sin(np.radians(9 * t)) + 5 * np.sin(np.radians(18 * t) + 1)
+        turns = SpinTest().spin(real, 850)
+        times, degrees, roll, _ = spin.solve(turns)
+        degrees, axis, side = spin.straighten(turns, times, degrees, roll)
+        slices = spin.to_slices(turns, times, degrees)
+        guess = np.array([np.mean(d) for d, _ in slices])
+        fix = np.array([roll, 0, axis / 1000, side / 1000, 0, 0, 0])
+        shift = refine.straighten(slices, fix, np.zeros(len(slices)))
+        fix, shift = refine.follow(slices, fix, shift, 0.1)
+
+        def wrong(a):
+            off = a - real(np.arange(len(a)) * 0.1 + 0.05)
+            return np.abs(off - np.median(off)).mean()
+        self.assertGreater(wrong(guess), 1.5)
+        self.assertLess(wrong(guess + shift), 0.6)
+
+
+class ShapeTest(unittest.TestCase):
+    """A 4 by 4 m room with a box in it, seen from a lidar 1 m up in the middle."""
+
+    def room(self, seed=1):
+        turn, down = np.meshgrid(np.radians(np.arange(0.5, 720, 1.0)),
+                                 np.radians(np.arange(3, 177, 1.0)), indexing="ij")
+        way = np.stack((np.sin(down) * np.cos(turn), np.sin(down) * np.sin(turn),
+                        np.cos(down)), axis=-1).reshape(-1, 3)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            far = np.minimum(np.where(way > 0, [2, 2, 1.4], [-2, -2, -1]) / way, 99).min(axis=1)
+            near, away = np.array([1.0, -0.5, -1.0]) / way, np.array([1.6, 0.5, -0.3]) / way
+        enter = np.nanmax(np.minimum(near, away), axis=1)
+        leave = np.nanmin(np.maximum(near, away), axis=1)
+        far = np.where((enter < leave) & (enter > 0), enter, far)
+        return way * (far + np.random.default_rng(seed).normal(0, 0.004, len(far)))[:, None]
+
+    def test_furniture_comes_out_in_its_real_shape(self):
+        points = self.room()
+        made = room.build(points)
+        self.assertEqual(len(made["walls"]), 4)
+        spots, faces = shape.furniture([(points, (0, 0, 0))], made)
+        self.assertGreater(len(faces), 1000)
+        self.assertLess(faces.max(), len(spots))
+        middle, half = np.array([1.3, 0, -0.65]), np.array([0.3, 0.5, 0.35])
+        off = np.abs(spots - middle) - half
+        gap = np.where((off > 0).any(axis=1), np.linalg.norm(np.maximum(off, 0), axis=1),
+                       -off.max(axis=1))
+        self.assertLess(np.percentile(gap, 95), 0.03)
+        front = spots[spots[:, 0] < 1.02]
+        self.assertGreater(np.ptp(front[:, 1]), 0.9)
+
+    def test_something_that_moved_is_left_out(self):
+        points = self.room()
+        n = len(points)
+        k = np.arange(n)
+        visitor = (k > n * 0.1) & (k < n * 0.14)
+        points[visitor] *= 0.4 / np.linalg.norm(points[visitor], axis=1)[:, None]
+        kept = shape.steady(points)
+        close = (np.linalg.norm(kept, axis=1) < 0.5).sum()
+        self.assertLess(close, 0.05 * visitor.sum())
+        self.assertGreater(len(kept), 0.98 * (n - visitor.sum()))
 
 
 class HouseTest(unittest.TestCase):

@@ -74,7 +74,7 @@ function guide(scan) {
   const spin = scan.mode === "spin", c = $("capture"); $("redo").hidden = spin; $("dial").hidden = scan.state !== "recording"; c.hidden = false; c.disabled = false;
   let title = "One moment", text = "";
   if (scan.state === "waiting" && spin) { title = "Start it spinning"; text = "The chart should show a side view of the room, with a flat floor and ceiling. Turn the lidar slowly counterclockwise, then press Space."; c.textContent = "Start recording"; }
-  else if (scan.state === "recording") { title = `${Math.floor(scan.elapsed)} seconds`; text = "Keep pace with the needle. Go a little past one full circle, then press Space. More circles add detail."; c.textContent = "Finish"; dial(scan.elapsed / scan.pace); }
+  else if (scan.state === "recording") { title = `${Math.floor(scan.elapsed)} seconds`; const lap = scan.elapsed / scan.pace, sharp = lap < 1.1 ? "Keep going past one full circle." : lap < 2 ? "Enough for a room. Keep going for more detail." : lap < 3 ? "Good detail. A third circle makes it finer." : "Fine detail. Finish whenever you like."; text = `${(scan.turns || 0).toLocaleString()} slices so far. Keep pace with the needle. ${sharp} Press Space to finish.`; c.textContent = "Finish"; dial(scan.elapsed / scan.pace); }
   else if (scan.state === "working" || scan.state === "done") { title = "Building the room"; text = "Working out how the lidar sat and turned, then straightening the walls. This takes a few seconds."; c.hidden = true; }
   else if (!spin) { const wait = scan.state === "waiting"; title = wait ? `Turn to ${scan.target}°` : "Hold still"; text = wait ? `${scan.count} of ${scan.total} done. Let go of the lidar, then press Space.` : "Capturing. Wait for the beep."; c.textContent = "Capture"; c.disabled = !wait; $("redo").disabled = !wait || !scan.count; }
   else c.hidden = true;
@@ -119,8 +119,13 @@ function about(a) {
   $("appGo").onclick = () => send(a.update ? "/update" : "/install"); $("appGo").disabled = !!(app.state.scan || app.state.walk || app.state.watching); if (a.leaving) setTimeout(() => window.close(), 700);
 }
 
+// The fine surface takes a while, so it replaces the quick one when it's ready.
+async function sharpen(version) {
+  try { const fine = await (await ask("/shape")).arrayBuffer(); if (known === version && app.state.map === version) { map.setShape(fine); map.wake(); } } catch { /* the quick one stays */ }
+}
+
 async function load(s) {
-  if (loading || s.map === known || s.scan && s.scan.mode === "spin") return;
+  if (loading || s.map === known || s.solving || s.scan && s.scan.mode === "spin") return;
   loading = true;
   const version = s.map, now = s.flat + "" + s.object, more = s.scans !== scansShown || now !== wasKind || s.object; wasKind = now;
   try {
@@ -129,10 +134,11 @@ async function load(s) {
     if (!s.scan) {
       let room = null; if (s.scans && !item) try { room = await (await ask("/room")).json(); } catch { /* too little to build a room from yet */ }
       if (item) { map.setObject(item); map.setLook("solid"); } else { map.setRoom(room); if (!room) map.setLook("points"); } document.querySelectorAll("[data-look=solid],[data-look=both]").forEach(b => b.disabled = !room && !item);
+      if (room && !room.flat) map.setShape(await (await ask("/shape?quick=1")).arrayBuffer());
       map.setNotes(await (await ask("/notes")).json());
       if (item) { $("top").value = 1000; $("bottom").value = 0; map.clip(); } else if (more && s.scans) map.hideCeiling(); scansShown = s.scans; $("paint").options[3].hidden = true; if ($("paint").value === "change") $("paint").value = "height"; map.setPaint();
     }
-    house(s); known = version; if (tidy && document.querySelector("[data-look=points]").ariaPressed === "true") press($("look"), "look", s.object || s.flat ? "points" : "clean");
+    house(s); known = version; if (s.scans && !s.scan && !s.object && !s.flat) sharpen(version); if (tidy && document.querySelector("[data-look=points]").ariaPressed === "true") press($("look"), "look", s.object || s.flat ? "points" : "clean");
     document.querySelector("[data-look=clean]").disabled = s.object || s.flat;
   } catch (e) { toast(e.message); known = version; }
   loading = false; map.wake(); if (app.state.map !== known) load(app.state);

@@ -174,7 +174,7 @@ class Scan:
                 if self.source.status != "scanning":
                     raise LidarError("The lidar disconnected during the scan.")
                 spent = time.monotonic() - self.started
-                if spent > 300 or demo and spent > self.pace * 1.12:
+                if spent > 420 or demo and spent > self.pace * 1.12:
                     break
         finally:
             self.source.listener = None

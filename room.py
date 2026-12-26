@@ -101,6 +101,21 @@ really square, and a diagonal one has to be long and solid to count.
             return ((crossing > low + edge) & (crossing < high - edge)).sum() > 12 * (high - low)
         return test
 
+    def band(line, c, s):
+        """How far from the line a wall's readings may be. Far walls come out a bit bent."""
+        if strict:
+            return 0.08
+        away = min(abs(line + ox * s - oy * c) for _, _, ox, oy in cells)
+        return 0.08 + 0.03 * min(max(away - 3, 0), 4)
+
+    def edge_on(line, c, s, start, end):
+        """A lidar can't see a wall that points right at it, so that's something else."""
+        for _, _, ox, oy in cells:
+            away, along = abs(line + ox * s - oy * c), ox * c + oy * s
+            if away > 0.2 * np.hypot(away, max(start - along, along - end, 0)):
+                return False
+        return True
+
     def repeats(q, line, start, end):
         """A slanted copy of a wall that is already there."""
         for q2, line2, start2, end2, _ in walls:
@@ -123,10 +138,10 @@ really square, and a diagonal one has to be long and solid to count.
             h = np.convolve(np.bincount(bins, weight, int(2 * SPAN / 0.04)), np.ones(3), "same")
             for b in np.argsort(-h)[:3]:
                 line = (b + 0.5) * 0.04 - SPAN
-                on = np.abs(across - line) < 0.08
+                on = np.abs(across - line) < band(line, c, s)
                 if on.sum() < 5:
                     continue
-                close = np.abs(-wx * s + wy * c - line) < 0.10
+                close = np.abs(-wx * s + wy * c - line) < band(line, c, s) + 0.02
                 for start, end in _runs(along[on], (wx * c + wy * s)[close],
                                         seen_through(c, s, line)):
                     inside = on & (along >= start) & (along <= end)
@@ -136,6 +151,8 @@ really square, and a diagonal one has to be long and solid to count.
                         if end - start < 1.1 or filled < 0.75 * (end - start) / 0.1:
                             continue
                         score *= 0.6
+                    if not strict and edge_on(line, c, s, start, end):
+                        continue
                     if end - start >= (0.4 if square else 0.8) \
                             and (best is None or score > best[0]) \
                             and (square or not repeats(q, line, start, end)):
@@ -146,7 +163,7 @@ really square, and a diagonal one has to be long and solid to count.
         _, q, line, start, end = best
         walls.append([q, line, start, end, best[0]])
         across, along = -px * np.sin(q) + py * np.cos(q), px * np.cos(q) + py * np.sin(q)
-        used = (np.abs(across - line) < 0.17) & (along > start - 0.12) & (along < end + 0.12)
+        used = (np.abs(across - line) < band(line, np.cos(q), np.sin(q)) + 0.09) & (along > start - 0.12) & (along < end + 0.12)
         px, py, weight = px[~used], py[~used], weight[~used]
         if len(px) < 8:
             break

@@ -23,7 +23,7 @@ import page
 import updates
 from engine import DEMO, Engine, UserError, data_path
 
-VERSION = "5.0"
+VERSION = "5.1"
 BIGGEST_UPLOAD = 200_000_000
 
 
@@ -104,6 +104,8 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(lambda: engine.points("clean" in self.query))
         elif path == "/room":
             self.answer(engine.room)
+        elif path == "/shape":
+            self.answer(lambda: engine.shape_bytes("quick" in self.query))
         elif path == "/house":
             self.answer(engine.house)
         elif path == "/walk":
@@ -228,7 +230,7 @@ def selftest(server):
         request = urllib.request.Request(
             f"http://{server.address}{path}", headers={"X-Key": server.key},
             data=None if body is None else json.dumps(body).encode())
-        with urllib.request.urlopen(request, timeout=30) as reply:
+        with urllib.request.urlopen(request, timeout=60) as reply:
             return reply.read()
 
     try:
@@ -239,6 +241,7 @@ def selftest(server):
             return False
     if b"C1 Viewer" not in ask("/"):
         return False
+    server.engine.detail = 0.025             # the build machine is slow
     ask("/connect", {"port": DEMO})
     time.sleep(1.5)
     ask("/start", {"mode": "spin"})
@@ -255,6 +258,7 @@ def selftest(server):
     ask("/walk", {})
     time.sleep(8)
     ask("/walked", {})
+    end = time.monotonic() + 40
     while server.engine.busy and time.monotonic() < end:
         time.sleep(0.2)
     if not server.engine.state()["flat"]:

@@ -155,6 +155,18 @@ export function setObject(buffer) {
   clip();
 }
 
+// The furniture's real surface, in place of the blocks. It arrives a moment after the walls.
+export function setShape(buffer) {
+  const [n, t] = new Uint32Array(buffer, 0, 2); if (!t || !room) return;
+  const blocks = solid.children.find(m => m.userData.things || m.userData.shape); if (blocks) { solid.remove(blocks); blocks.geometry.dispose(); blocks.material.dispose(); }
+  const g = new THREE.BufferGeometry(), xyz = new Float32Array(buffer, 8, n * 3), color = new Float32Array(n * 3);
+  const a = new THREE.Color("#3f86a6"), b = new THREE.Color("#a8dcd0"), c = new THREE.Color();
+  for (let i = 0; i < n; i++) { c.copy(a).lerp(b, Math.min(1, Math.max(0, (xyz[3 * i + 2] - room.floor) / 2))); c.toArray(color, 3 * i); }
+  g.setAttribute("position", new THREE.BufferAttribute(xyz, 3)); g.setAttribute("color", new THREE.BufferAttribute(color, 3));
+  g.setIndex(new THREE.BufferAttribute(new Uint32Array(buffer, 8 + n * 12, t * 3), 1)); g.computeVertexNormals();
+  const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, side: THREE.DoubleSide, clippingPlanes: planes })); m.castShadow = m.receiveShadow = true; m.userData.shape = true; solid.add(m); clip();
+}
+
 export function clip() {
   const span = bounds.high - bounds.low, top = +$("top").value / 1000, bottom = +$("bottom").value / 1000;
   const high = top >= 1 ? 99 : bounds.low + span * top, low = bottom <= 0 ? -99 : bounds.low + span * bottom;

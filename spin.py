@@ -10,7 +10,6 @@ import numpy as np
 BINS = 180          # 2-degree bins around each slice
 MAX_SLICES = 640    # keeps the work quick
 PER_HALF = 60       # slices per half circle: enough to follow the speed
-MAX_KEPT = 1200     # slices in the finished cloud
 SMOOTH = 0.5        # how strongly to prefer a steady spin
 STIFF = 4000        # how strongly the wall correction keeps the spin steady
 
@@ -129,7 +128,7 @@ def solve(turns):
     if len(turns) < 15:
         raise SpinError("That recording was too short. Keep recording until the lidar "
                         "has gone all the way round at least once.")
-    turns = turns[:MAX_KEPT]
+    turns = turns[::-(-len(turns) // 1200)]   # a long scan turns slowly enough for this
     everything, seen = _profiles(turns)
     lag, mirror, fine_mirror, score = _find_half_turn(everything, seen)
     if not lag or score > 0.75:

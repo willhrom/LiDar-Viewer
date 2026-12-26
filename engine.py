@@ -8,6 +8,7 @@ import re
 import struct
 import threading
 import time
+import traceback
 import urllib.request
 
 import numpy as np
@@ -21,6 +22,7 @@ import plan
 import refine
 import report
 import room
+import shape
 import settle
 import thing
 from lidar import DemoLidar, Lidar, available_ports
@@ -61,6 +63,7 @@ def fit_checks(checks):
     return 1.0, float((true - raw).mean())
 
 
+SOLVER = 2        # the same, for scans that were spun by hand
 MAPPER = 3        # goes up when walks are mapped better, so that saved ones get redrawn
 
 
@@ -187,6 +190,9 @@ class Engine:
         self.floors, self.floor = [], 0
         self.walk_as = None          # what the walk being mapped is for
         self.finder = None           # finds the lidar on a finished map
+        self.redo = []               # scans from an older version, waiting to be solved again
+        self.detail = 0.01           # metres: how fine the furniture surface is
+        self._shapes = (None, None)  # the furniture surface, and which map it belongs to
         self.watching = None         # an object scan being made
         self.thing = None            # a finished object: {"made", "turns"}
         self.before = None           # an earlier map, kept to compare with
@@ -275,7 +281,8 @@ class Engine:
     @property
     def busy(self):
         return bool(self.scan and self.scan.active) or not self.finished \
-            or bool(self.walk) or bool(self.watching) or bool(self.finder)
+            or bool(self.walk) or bool(self.watching) or bool(self.finder) \
+            or bool(self.redo)
 
     def say(self, text, warn=False):
         self.note, self.warn = text, warn
@@ -381,6 +388,10 @@ class Engine:
             if self.watching and self.watching.state == "done":
                 self._watched()
             scan = self.scan
+            again = self.redo[0] if self.redo else None
+        if again is not None:
+            return self._solve_again(again)
+        with self.lock:
             if not scan or self.finished:
                 return
             if scan.active:
@@ -657,7 +668,7 @@ class Engine:
             if flat["turns"]:
                 arrays[tag + "walk"] = np.frombuffer(
                     cloud.recording_bytes(flat["turns"], "walk"), np.uint8)
-        meta = {"format": 1, "mapper": MAPPER, "poses": [p for _, p, _ in entries],
+        meta = {"format": 1, "mapper": MAPPER, "solver": SOLVER, "poses": [p for _, p, _ in entries],
                 "notes": floors[0]["notes"] if floors else notes,
                 "origins": [o for _, o in floors[0]["flat"]["scans"]] if floors else [],
                 "floors": [{"name": f["name"], "level": f["level"], "pose": f["pose"],
@@ -722,6 +733,10 @@ class Engine:
             self.floors = floors
             self.version += 1
             self.say("Map opened.")
+            if meta.get("solver", 0) < SOLVER:
+                self.redo = [k for k, p in enumerate(placed) if p[3]]
+                if self.redo:
+                    self.say("Map opened. Solving its scans again to make them sharper.")
             if old:
                 self._redraw(list(range(len(floors))))
 
@@ -869,9 +884,44 @@ class Engine:
             scan.level = settle.level(self.own_cloud())
         return found
 
-    def _refine(self, scan):
+    @staticmethod
+    def _follow(scan, fix, shift):
+        """Give every slice of a hand-spun scan its own angle, if that makes it sharper."""
+        was = refine.crispness(refine.rebuild(scan.slices, fix, shift))
+        try:
+            shift = refine.straighten(scan.slices, fix, shift)
+            fix, shift = refine.follow(scan.slices, fix, shift, 0.1)
+        except (room.RoomError, np.linalg.LinAlgError):
+            return None
+        now = refine.crispness(refine.rebuild(scan.slices, fix, shift))
+        scan.uneven = False
+        good = abs(fix[1]) < 8 and np.abs(fix[5:]).max() < 8
+        return (fix, shift) if good and now[0] < 1.02 * was[0] and now[1] > 0.95 * was[1] else None
+
+    def _solve_again(self, k):
+        """Rebuild a saved scan from its raw readings, turned the way it was before."""
+        old, record = self.placed[k][0], self.placed[k][3]
+        new = None
+        try:
+            scan = SavedScan(record, "")
+            scan._work_out(record)
+            fixed = self._refine(scan, {"roll": round(scan.roll, 1), "offset": round(scan.axis_mm)})
+            if fixed:
+                new = refine.rebuild(scan.slices, fixed[0], fixed[1])
+                new = shape.face_like(new, old)
+        except Exception:                    # then the saved points stay as they are
+            traceback.print_exc()
+        with self.lock:
+            if k < len(self.placed) and self.placed[k][0] is old and new is not None:
+                self.placed[k][0], self.placed[k][2] = new, merge.Outline(new)
+            self.redo = self.redo[1:]
+            self.version += 1
+            if not self.redo:
+                self.say("Map opened, and solved again with this version's sharper scans.")
+
+    def _refine(self, scan, adjust=None):
         """Work out exactly how the lidar sat on its stand, from the room's own surfaces."""
-        a = self.adjust
+        a = adjust or self.adjust
         tip = getattr(scan, "level", None)
         tip = np.eye(3) if tip is None else tip
         first = [a["roll"], 0.0, a["offset"] / 1000, scan.side_mm / 1000, 0.0,
@@ -883,13 +933,20 @@ class Engine:
             found = refine.solve(scan.slices, first, knots=int(min(40, max(14, turned / 11))),
                                  stiff=0.3 if scan.mode == STEP else 0.6)
         except (room.RoomError, np.linalg.LinAlgError):
-            return None
+            found = None
+        if found:
+            fix, shift, before, after = found
+            if after > 0.95 * before or abs(fix[1]) > 8 or np.abs(fix[5:]).max() > 8 \
+                    or np.abs(shift).max() > 20:
+                found = None
+        if scan.mode == SPIN:
+            better = self._follow(scan, *(found[:2] if found else
+                                          (np.array(first), np.zeros(len(scan.slices)))))
+            if better:
+                found = better
         if not found:
             return None
-        fix, shift, before, after = found
-        if after > 0.95 * before or abs(fix[1]) > 8 or np.abs(fix[5:]).max() > 8 \
-                or np.abs(shift).max() > 20:
-            return None
+        fix, shift = found[:2]
         return fix, shift, (round(float(fix[0]), 1), round(float(fix[2]) * 1000))
 
     # Map ------------------------------------------------------------------
@@ -1002,6 +1059,34 @@ class Engine:
                 out.append((merge.place(own, self.pose), self.pose[1:3]))
             return out
 
+    def _scans3(self):
+        """Every 3D scan with its lidar's position, without anything that moved."""
+        with self.lock:
+            each = [(c, p) for c, p, _, _ in self.placed]
+            own = self.own_cloud()
+            if len(own):
+                each.append((own, self.pose))
+        return [(merge.place(shape.steady(c), p), p[1:4]) for c, p in each]
+
+    def shape(self, quick=False):
+        """The real shapes in the room: (points, triangles). quick: rougher, in a second."""
+        if self.flat or self.thing or self.busy:
+            return np.empty((0, 3), np.float32), np.empty((0, 3), np.uint32)
+        key, made = self._shapes
+        if quick and key != self.version:
+            return shape.furniture(self._scans3(), self.room(), 0.025)
+        if key != self.version:
+            key = self.version
+            made = shape.furniture(self._scans3(), self.room(), self.detail)
+            self._shapes = key, made
+        return made
+
+    def shape_bytes(self, quick=False):
+        """For the window: two counts, then the points, then the triangles."""
+        points, faces = self.shape(quick)
+        return np.array([len(points), len(faces)], np.uint32).tobytes() + points.tobytes() \
+            + faces.astype(np.uint32).tobytes()
+
     def open_file(self, data, name, side=None):
         if side:
             self._level(side)                # complains if there's nothing to add to
@@ -1036,7 +1121,7 @@ class Engine:
             if scan and not self.finished:
                 shown = {"mode": scan.mode, "state": scan.state, "count": len(scan.slices),
                          "total": len(scan.angles) + len(scan.earlier), "target": scan.target,
-                         "pace": scan.pace, "saved": isinstance(scan, (SavedScan, SavedSteps)),
+                         "pace": scan.pace, "turns": len(scan.recording), "saved": isinstance(scan, (SavedScan, SavedSteps)),
                          "elapsed": round(time.monotonic() - scan.started, 1)
                          if scan.state == "recording" else 0}
             has_scan = bool(scan and scan.slices)
@@ -1060,6 +1145,7 @@ class Engine:
                 "floor": self.floor, "storey": self.settings["storey"],
                 "find": self.finder and {"status": self.finder.status,
                                          "floor": self.finder.floor},
+                "solving": bool(self.redo),
                 "canAdjust": has_scan, "canFill": bool(scan and self.finished and scan.can_fill
                                                           and s is scan.source), "before": bool(self.before), "reopen": self.has_last,
                 "accuracy": self._accuracy(), "phone": self.settings["phone"],
@@ -1120,8 +1206,8 @@ class Engine:
             version, known = self.version, self._room
         if not known or known[0] != version:
             try:
-                scans = self.scans()
-                if not scans:
+                scans = [] if self.flat else [(c, o[:2]) for c, o in self._scans3()]
+                if not scans and not self.flat:
                     raise room.RoomError("Finish a scan first.")
                 made = self._solid(self.flat) if self.flat else room.build(scans)
                 if isinstance(made, Exception):
@@ -1214,7 +1300,12 @@ class Engine:
                     parts.append((f"{f['name']} {name.lower()}", color, tri.astype(np.float32)))
             return "house.glb", room.glb_bytes(parts)
         if kind == "glb":
-            return "room.glb", room.glb_bytes(room.meshes(self.room()))
+            parts = room.meshes(self.room())
+            points, faces = self.shape()
+            if len(faces):
+                parts = [p for p in parts if p[0] != "Furniture"] \
+                    + [("Furniture", room.THINGS, points[faces].reshape(-1, 3))]
+            return "room.glb", room.glb_bytes(parts)
         if kind == "svg":
             return "floor-plan.svg", plan.draw(
                 self.room(), self.settings["units"], items).encode()
