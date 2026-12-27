@@ -16,6 +16,7 @@ import engine
 import laps
 import locate
 import merge
+import progress
 import refine
 import report
 import room
@@ -260,6 +261,24 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rows[0][3], 120)
         self.assertEqual(rows[1][1], "142 sq ft")     # 129.2 sq ft plus 10%
         self.assertEqual(report.names(28)[-2:], ["AA", "AB"])
+
+
+class ProgressTest(unittest.TestCase):
+    def test_shares_of_a_job_add_up_and_never_go_back(self):
+        seen = []
+        part = lambda: progress._here.job["part"]
+        with progress.job("Work"):
+            with progress.span(0, 0.5):
+                for _ in progress.steps("abcd"):
+                    progress.at(0.5)
+                    seen.append(part())
+            with progress.job("Inside"):            # doesn't get a bar of its own
+                self.assertEqual(len(progress._jobs), 1)
+            progress.at(0.2)
+            self.assertEqual(part(), 0.5)
+        self.assertEqual(seen, [0.0625, 0.1875, 0.3125, 0.4375])
+        self.assertEqual(progress._jobs, [])
+        progress.at(0.5)                            # nothing running: nothing happens
 
 
 class MarkTest(unittest.TestCase):

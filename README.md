@@ -46,7 +46,8 @@ again. Choose **Demo room** to try the app without a lidar.
 
 It's fine if you push unevenly, or if the turntable rocks or creeps a little: the app works out how
 the lidar was turned, tilted and moved at every slice, from the room itself. It uses the ceiling as
-its level, so keep that in view. This takes one to two minutes. Hand-spun maps saved by an older version are solved again
+its level, so keep that in view. This takes one to two
+minutes, and a bar shows how much is left. Hand-spun maps saved by an older version are solved again
 when you open them; the file itself only changes if you save.
 
 **Step by step** works with the marks on `angle-guide.pdf` instead of a smooth spin.

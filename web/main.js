@@ -17,6 +17,21 @@ function options(select, list, keep) {
 }
 function setView(v) { view = v; document.body.dataset.view = v; press($("views"), "view", v); apply(); }
 
+// A bar for every long job, kept in place while it runs so that it glides.
+const lasts = t => t === null ? "" : t < 60 ? `About ${t} seconds left` : `About ${(t / 60).toFixed(1).replace(".0", "")} ${t === 60 ? "minute" : "minutes"} left`;
+function bars(jobs) {
+  const box = $("busy"); box.hidden = !jobs.length;
+  while (box.children.length > jobs.length) box.lastChild.remove();
+  jobs.forEach((j, i) => {
+    let e = box.children[i]; if (!e) { e = document.createElement("div"); e.className = "job"; e.setAttribute("role", "progressbar"); e.innerHTML = "<strong></strong><span></span><div><i></i></div>"; box.append(e); }
+    const [name, left] = e.children, bar = e.querySelector("i"), unsure = j.part === 0, percent = Math.round(j.part * 100);
+    if (name.textContent !== j.text) { bar.style.transition = "none"; bar.style.width = 0; bar.offsetWidth; bar.style.transition = ""; }
+    name.textContent = j.text; e.setAttribute("aria-label", j.text); e.classList.toggle("unsure", unsure); bar.style.width = unsure ? "" : percent + "%";
+    if (unsure) e.removeAttribute("aria-valuenow"); else e.setAttribute("aria-valuenow", percent);
+    left.textContent = unsure ? "" : lasts(j.left) || percent + "%";
+  });
+}
+
 function apply() {
   const s = app.state; if (!s) return;
   const on = s.source?.status === "scanning", scan = s.scan, guided = scan && !scan.saved && ["spin", "step"].includes(scan.mode);
@@ -44,7 +59,7 @@ function apply() {
   if (look) { $("scan").textContent = look.state === "recording" ? "Finish" : "Working"; $("scan").disabled = look.state !== "recording" || look.saved; }
   $("spots").hidden = !!scan || !!w || !!look || s.object || s.flat || !s.scans || kind === "object"; $("addSaved").disabled = !!s.solving; $("add").disabled = !!s.solving || !!scan || !!w || !!look || s.object || s.flat || !on || !s.scans; $("next").disabled = !!scan || s.fits < 2; $("remove").disabled = !s.canRemove; $("open").disabled = !!scan || !!w || !!look;
   $("note").textContent = scan ? scan.saved || scan.state === "done" || scan.mode === "servo" ? scan.state === "working" || scan.state === "done" || scan.saved ? "Building the room" : `Slice ${scan.count} of ${scan.total}. Keep the room still.` : "" : s.note;
-  $("note").classList.toggle("warn", s.warn && !scan); $("busy").hidden = !s.solving;
+  $("note").classList.toggle("warn", s.warn && !scan); bars(s.jobs || []);
   document.querySelectorAll(".needsMap").forEach(e => e.hidden = !s.scans || !!scan || !!w || !!look); document.querySelectorAll(".roomOnly").forEach(e => { if (!e.matches(".needsMap") || s.object) e.hidden = s.object; });
   for (const q of ["[data-camera=walk]", "[data-measure=height]", "[data-measure=area]", "#paint option[value=range]", "#paint option[value=scan]"]) document.querySelector(q).hidden = s.object;
   $("compareBox").hidden ||= s.flat || s.object; $("fix").hidden ||= !s.canAdjust;
@@ -75,7 +90,7 @@ function guide(scan) {
   let title = "One moment", text = "";
   if (scan.state === "waiting" && spin) { title = "Start it spinning"; text = "The chart should show a side view of the room, with a flat floor and ceiling. Turn the lidar slowly counterclockwise, then press Space."; c.textContent = "Start recording"; }
   else if (scan.state === "recording") { title = `${Math.floor(scan.elapsed)} seconds`; const lap = scan.elapsed / scan.pace, sharp = lap < 1.1 ? "Keep going past one full circle." : lap < 2 ? "Enough for a room. Keep going for more detail." : lap < 3 ? "Good detail. A third circle makes it finer." : "Fine detail. Finish whenever you like."; text = `${(scan.turns || 0).toLocaleString()} slices so far. Keep pace with the needle. ${sharp} Press Space to finish.`; c.textContent = "Finish"; dial(scan.elapsed / scan.pace); }
-  else if (scan.state === "working" || scan.state === "done") { title = "Building the room"; text = "Working out how the lidar sat and turned, then straightening the walls. This takes a few seconds."; c.hidden = true; }
+  else if (scan.state === "working" || scan.state === "done") { title = "Building the room"; text = "Working out how the lidar sat and turned, then straightening the walls. The bar shows how far it is."; c.hidden = true; }
   else if (!spin) { const wait = scan.state === "waiting"; title = wait ? `Turn to ${scan.target}°` : "Hold still"; text = wait ? `${scan.count} of ${scan.total} done. Let go of the lidar, then press Space.` : "Capturing. Wait for the beep."; c.textContent = "Capture"; c.disabled = !wait; $("redo").disabled = !wait || !scan.count; }
   else c.hidden = true;
   $("guideTitle").textContent = title; $("guideText").textContent = text;
@@ -128,9 +143,9 @@ async function sharpen(version) {
 let skinned = -1, skinning = false;
 async function mesh() {
   if (skinning || skinned === known || !app.state.scans || app.state.flat || app.state.object) return;
-  const version = known; skinning = true; $("meshText").hidden = false; $("meshText").textContent = "Building the mesh. This can take half a minute.";
+  const version = known; skinning = true;
   try { const all = await (await ask("/shape?all=1")).arrayBuffer(); if (known === version) { map.setSkin(all); skinned = version; map.wake(); } } catch (e) { toast(e.message); skinned = version; }
-  skinning = false; $("meshText").hidden = true; if (known !== version && wantsMesh()) mesh();
+  skinning = false; if (known !== version && wantsMesh()) mesh();
 }
 const wantsMesh = () => document.querySelector("[data-look=mesh]").ariaPressed === "true";
 

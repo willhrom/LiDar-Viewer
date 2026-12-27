@@ -7,6 +7,7 @@ reached stays open: nothing is made up.
 """
 import numpy as np
 
+import progress
 import strands
 
 ACROSS, DOWN = 600, 300             # the view from the lidar: 0.6 degrees per cell
@@ -213,6 +214,7 @@ def _fuse(scans, low, high, size):
     inside = np.stack(np.meshgrid(*[np.arange(BLOCK)] * 3, indexing="ij"), -1).reshape(-1, 3)
     corners = np.argwhere(busy) * BLOCK
     for k in range(0, len(corners), 1500):    # some at a time keeps memory small
+        progress.at(0.1 + 0.9 * k / len(corners))
         where = (corners[k:k + 1500, None] + inside).reshape(-1, 3)
         where = where[(where < shape).all(axis=1)]
         total, weight = np.zeros(len(where), np.float32), np.zeros(len(where), np.float32)
@@ -368,14 +370,19 @@ def _solid(scans, room, size, whole):
     every = np.concatenate([p for p, _ in scans])
     hung = None
     if size <= FINE:                          # paper chains and the like are drawn as strands
-        hung = _hung(scans, every, walls, room["ceiling"])
+        with progress.span(0, 0.28):
+            hung = _hung(scans, every, walls, room["ceiling"])
         if hung:
             scans = [(p[~strands.hanging(p, room["ceiling"], walls)], o) for p, o in scans]
     low, high = (np.percentile(every[:, :2], q, axis=0) for q in (0.3, 99.7))
     low = np.append(low - 0.15, room["floor"] - 0.06)
     high = np.append(high + 0.15, room["ceiling"] + 0.06)
     size = max(size, float((np.prod(high - low) / MOST) ** (1 / 3)))
-    points, faces = _skin(_fuse(scans, low, high, size), low, size)
+    with progress.span(0.28, 0.58):
+        grid = _fuse(scans, low, high, size)
+    points, faces = _skin(grid, low, size)
+    del grid
+    progress.at(0.8)
     if not len(faces):
         return np.empty((0, 3)), np.empty((0, 3), int), hung
     # Leave out what the crisp walls, floor and ceiling already show.
@@ -412,4 +419,5 @@ def _solid(scans, room, size, whole):
     if not len(faces):
         return np.empty((0, 3)), np.empty((0, 3), int), hung
     points, faces = _pack(points, faces)
+    progress.at(0.9)
     return _smooth(points, faces), faces, hung

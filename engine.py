@@ -20,6 +20,7 @@ import laps
 import locate
 import merge
 import plan
+import progress
 import refine
 import report
 import room
@@ -108,12 +109,15 @@ class Walk:
                 if isinstance(self.source, DemoLidar):
                     self.source.walk(False)
             else:
-                for start, end, points in self.turns:
-                    self.walker.add(points, end - start, end - last if last else None)
-                    last = end
+                with progress.job("Drawing the walk"):
+                    for i, (start, end, points) in enumerate(self.turns):
+                        progress.at(0.95 * i / len(self.turns))
+                        self.walker.add(points, end - start, end - last if last else None)
+                        last = end
             self.state = "working"
             if len(self.walker.keys) > 1:
-                self.walker.finish()
+                with progress.job("Finishing the walk"):
+                    self.walker.finish()
             self.state = "done"
         except Exception:
             self.state = "failed"
@@ -151,7 +155,8 @@ class ObjectScan:
                 self.source.thing(False)
         self.state = "working"
         try:
-            self.made = thing.solve(self.turns)
+            with progress.job("Building the object"):
+                self.made = thing.solve(self.turns)
         except thing.ThingError as e:
             self.error = str(e)
         except (ValueError, IndexError, np.linalg.LinAlgError):
@@ -415,7 +420,8 @@ class Engine:
             if scan.roll is not None:
                 self.adjust.update(roll=round(scan.roll, 1), offset=round(scan.axis_mm))
         # Fitting takes a few seconds, so it runs without holding the lock.
-        fixed = self._refine(scan) if scan.slices else None
+        with progress.job("Working out the scan"):
+            fixed = self._refine(scan) if scan.slices else None
         with self.lock:
             if fixed:
                 scan.fix, scan.shift, scan.found = fixed
@@ -442,9 +448,10 @@ class Engine:
                         "fill it in, turn the whole stand a quarter turn and add another scan.")
             if self.placed:
                 self.say("Lining it up with your other scans")
-                text, warn = self._fit()
-                if not warn and self._unite():
-                    text += " They've been matched up closely."
+                with progress.job("Lining the scans up"):
+                    text, warn = self._fit()
+                    if not warn and self._unite():
+                        text += " They've been matched up closely."
         with self.lock:
             self.version += 1
             self.say(text, warn)
@@ -905,13 +912,17 @@ class Engine:
         try:
             slices, tilt, fix = laps.level(scan.slices, first)
             turned = np.ptp([float(np.mean(t)) for t, _ in slices])
-            found = refine.solve(slices, fix, knots=int(min(40, max(14, turned / 11))), stiff=0.6)
+            with progress.span(0.01, 0.12):
+                found = refine.solve(slices, fix, knots=int(min(40, max(14, turned / 11))), stiff=0.6)
             shift = plain
             if found and abs(found[0][1]) < 8 and np.abs(found[0][5:]).max() < 8:
                 fix, shift = found[:2]
-            shift = refine.straighten(slices, fix, shift)
-            _, shift = refine.follow(slices, fix, shift, 0.1)
-            slices, fix, motion = laps.solve(scan.slices, tilt, fix, shift)
+            with progress.span(0.12, 0.4):
+                shift = refine.straighten(slices, fix, shift)
+            with progress.span(0.4, 0.58):
+                _, shift = refine.follow(slices, fix, shift, 0.1)
+            with progress.span(0.58, 0.97):
+                slices, fix, motion = laps.solve(scan.slices, tilt, fix, shift)
         except (room.RoomError, np.linalg.LinAlgError):
             return None
         now = refine.crispness(refine.rebuild(slices, fix, motion))
@@ -928,7 +939,10 @@ class Engine:
         try:
             scan = SavedScan(record, "")
             scan._work_out(record)
-            fixed = self._refine(scan, {"roll": round(scan.roll, 1), "offset": round(scan.axis_mm)})
+            with progress.job("Sharpening this map" if len(self.again) == 1 else
+                              f"Sharpening this map, {len(self.again)} scans to go"):
+                fixed = self._refine(scan, {"roll": round(scan.roll, 1),
+                                            "offset": round(scan.axis_mm)})
             if fixed:
                 new = refine.rebuild(scan.slices, fixed[0], fixed[1])
                 turned = shape.face_like(new, old)
@@ -941,8 +955,9 @@ class Engine:
             if k < len(self.placed) and self.placed[k][0] is old and new is not None:
                 self.placed[k][0], self.placed[k][2] = new, merge.Outline(new)
                 self.placed[k].solved = solved
-        if last:
-            self._unite()
+        if last and len(self.placed) > 1:
+            with progress.job("Lining the scans up"):
+                self._unite()
         with self.lock:
             self.again = self.again[1:]
             self.version += 1
@@ -984,7 +999,7 @@ class Engine:
         if len(items) < 2:
             return done
         world = [merge.place(i[0], i[1]) for i in items]
-        for k in range(len(items) - 1, -1, -1):          # the newest first
+        for k in progress.steps(range(len(items) - 1, -1, -1)):          # the newest first
             item = items[k]
             if not item.solved:
                 continue
@@ -1166,7 +1181,8 @@ class Engine:
             return shape.furniture(self._scans3(), self.room(), 0.025)
         if key != self.version:
             key = self.version
-            made = shape.furniture(self._scans3(), self.room(), self.detail)
+            with progress.job("Building the furniture"):
+                made = shape.furniture(self._scans3(), self.room(), self.detail)
             self._shapes = key, made
         return made
 
@@ -1177,7 +1193,8 @@ class Engine:
         key, made = self._skins
         if key != self.version:
             key = self.version
-            made = shape.furniture(self._scans3(), self.room(), max(self.detail, 0.015), True)
+            with progress.job("Building the mesh"):
+                made = shape.furniture(self._scans3(), self.room(), max(self.detail, 0.015), True)
             self._skins = key, made
         return made
 
@@ -1269,7 +1286,7 @@ class Engine:
                 "floor": self.floor, "storey": self.settings["storey"],
                 "find": self.finder and {"status": self.finder.status,
                                          "floor": self.finder.floor},
-                "solving": bool(self.again),
+                "solving": bool(self.again), "jobs": progress.jobs(),
                 "canAdjust": has_scan, "canFill": bool(scan and self.finished and scan.can_fill
                                                           and s is scan.source), "before": bool(self.before), "reopen": self.has_last,
                 "accuracy": self._accuracy(), "phone": self.settings["phone"],

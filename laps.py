@@ -9,6 +9,7 @@ import warnings
 
 import numpy as np
 
+import progress
 import refine
 import room
 
@@ -182,7 +183,7 @@ def align(slices, fix, motion, rounds=4, reach=30.0, quickest=6.0, anchor=None):
     weight = np.sin((np.arange(DOWN) + 0.5) * np.pi / DOWN).astype(np.float32)
     weight[:DOWN // 10] = weight[-(DOWN // 10):] = 0
     known = None if anchor is None else _panorama(anchor)
-    for turns in range(rounds):
+    for turns in progress.steps(range(rounds)):
         now = base + motion[:, TURN]
         table, middle = _table(slices, fix, motion, base)
         group = np.floor((now - now.min()) / 180).astype(int)
@@ -328,7 +329,7 @@ def settle(slices, fix, motion, sizes=(0.3, 0.25, 0.2, 0.2, 0.15, 0.15, 0.12, 0.
         motion[:, c] = spread[c] @ value[c]
     jerk = 0.25 * max(1.0, 437 / n)
     turns = 0
-    for size in sizes:
+    for size in progress.steps(sizes):
         for _ in range(2):
             p = place(fix, motion[k], turn, angle, far)
             whole = base + motion[:, TURN]
@@ -464,18 +465,24 @@ def solve(slices, tilt, fix, shift):
     to each slice's angle. Returns (slices, fix, motion)."""
     base = np.array([float(np.mean(t)) for t, _ in slices])
     now = respun(slices, base + shift, tilt)
-    motion = align(now, fix, np.zeros((len(slices), 5)))
+    with progress.span(0, 0.1):
+        motion = align(now, fix, np.zeros((len(slices), 5)))
     # With and without straightening: whichever ends up with more wall in straight lines.
     tried = []
-    for start in (motion, unbend(now, fix, motion)):
-        made = settle(now, fix, start, (0.3, 0.25, 0.2, 0.15, 0.12))
+    with progress.span(0.1, 0.35):
+        straight = unbend(now, fix, motion)
+    for start, part in ((motion, 0.35), (straight, 0.53)):
+        with progress.span(part, part + 0.18):
+            made = settle(now, fix, start, (0.3, 0.25, 0.2, 0.15, 0.12))
         tried.append((refine.crispness(rebuild(now, *made))[1], made))
     fix, motion = max(tried, key=lambda t: t[0])[1]
     base = np.array([float(np.mean(t)) for t, _ in now])
     now = respun(slices, base + motion[:, TURN], tilt)
     motion[:, TURN] = 0
-    motion = align(now, fix, motion, 2, 10)
-    fix, motion = settle(now, fix, motion, (0.2, 0.15, 0.12, 0.10, 0.10))
+    with progress.span(0.71, 0.76):
+        motion = align(now, fix, motion, 2, 10)
+    with progress.span(0.76, 1):
+        fix, motion = settle(now, fix, motion, (0.2, 0.15, 0.12, 0.10, 0.10))
     return now, fix, motion
 
 
@@ -486,5 +493,7 @@ def join(slices, fix, motion, anchor):
     anchor = anchor[np.linalg.norm(anchor, axis=1) < 8]
     if len(anchor) > 250000:
         anchor = anchor[np.random.default_rng(0).permutation(len(anchor))[:250000]]
-    turned = align(slices, fix, motion, 2, 24, anchor=anchor)
-    return settle(slices, fix, turned, (0.4, 0.3, 0.25, 0.2, 0.15, 0.12, 0.10), anchor=anchor)
+    with progress.span(0, 0.14):
+        turned = align(slices, fix, motion, 2, 24, anchor=anchor)
+    with progress.span(0.14, 1):
+        return settle(slices, fix, turned, (0.4, 0.3, 0.25, 0.2, 0.15, 0.12, 0.10), anchor=anchor)

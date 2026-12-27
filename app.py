@@ -23,7 +23,7 @@ import page
 import updates
 from engine import DEMO, Engine, UserError, data_path
 
-VERSION = "5.4"
+VERSION = "5.5"
 BIGGEST_UPLOAD = 200_000_000
 
 

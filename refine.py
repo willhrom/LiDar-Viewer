@@ -8,6 +8,7 @@ the surfaces that the scan found come out that way.
 import numpy as np
 
 import cloud
+import progress
 import room
 import spin
 
@@ -94,7 +95,7 @@ def solve(slices, fix, knots=0, stiff=0.6, rounds=(0.15, 0.10, 0.07, 0.05, 0.04,
         return place(fix, turn + (np.interp(k, spots, bend) if knots else 0), angle, far)
 
     before = after = None
-    for gate in rounds:
+    for gate in progress.steps(rounds):
         p = points(fix, bend)
         surfaces, _ = _surfaces(p)
         for _ in range(4):
@@ -285,7 +286,7 @@ def follow(slices, fix, shift, jerk=0.05, square=True, rounds=(0.25, 0.25, 0.2, 
     first, facing, turns = fix.copy(), None, 0
     D = np.diff(np.eye(n), 2, axis=0)
     base = np.array([float(np.mean(t)) for t, _ in slices])
-    for size in rounds:
+    for size in progress.steps(rounds):
         for _ in range(2):
             now = turn + shift[k]
             p = place(fix, now, angle, far)
@@ -549,7 +550,7 @@ def _unstretch(now, s, rest, reach, parts=18, seed=1):
             - 0.003 * (ring ** 2).sum(axis=1)
 
     best = None
-    for first in np.radians(np.arange(0, 90, 7.5)):          # a small evolution strategy
+    for first in progress.steps(np.radians(np.arange(0, 90, 7.5))):          # a small evolution strategy
         mean = np.zeros(parts + 1)
         mean[-1] = first
         C, sigma = np.diag(np.r_[np.full(parts, 0.25), 0.08] ** 2), 1.0
@@ -628,9 +629,11 @@ def straighten(slices, fix, shift, jerk=0.12, rounds=80):
         P[np.arange(len(pairs)), pairs[:, 0]], P[np.arange(len(pairs)), pairs[:, 1]] = -1, 1
         for _ in range(12):                     # first only the pairs, turning one way
             now = _onward(now, hold, P, np.pi)
-        now = _unstretch(now, s, rest, reach)
+        with progress.span(0.25, 0.6):
+            now = _unstretch(now, s, rest, reach)
     G = np.diff(np.eye(n), axis=0)
     for turns in range(rounds):
+        progress.at(0.6 + 0.4 * turns / rounds)
         x, y = reach * np.cos(now[s] + rest), reach * np.sin(now[s] + rest)
         way = np.full(len(s), np.nan)
         length = np.zeros(len(s))

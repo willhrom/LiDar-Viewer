@@ -6,6 +6,8 @@ into a line, and the line gets the thickness that the lidar saw from the side.
 """
 import numpy as np
 
+import progress
+
 DROP = 0.9           # how far below the ceiling they may hang, in metres
 STEP = 0.02
 
@@ -78,6 +80,7 @@ def find(points, origin, ceiling):
     line = spots.copy()
     wide = np.clip(0.11 * np.sqrt(40 / crowd), 0.10, 0.20)       # look further where it's sparse
     for turn in range(9):
+        progress.at(turn / 12)
         middle, way, straight = _along(line, weight, spots, wide)
         move = middle - line
         line = line + move - (move * way).sum(axis=1)[:, None] * way * (straight > 0.4)[:, None]

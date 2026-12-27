@@ -133,7 +133,6 @@
       <h2>Look</h2>
       <div class="switch" id="look" role="group" aria-label="Show">
         <button data-look="points">Points</button><button data-look="clean">Clean</button><button data-look="solid">Solid</button><button data-look="both">Both</button><button data-look="mesh">Mesh</button></div>
-      <p class="help" id="meshText" role="status" hidden></p>
       <label for="paint">Color points by</label>
       <select id="paint"><option value="height">Height</option><option value="range">Distance from lidar</option><option value="scan">Scan</option><option value="change" hidden>What changed</option></select>
       <div class="slider"><label for="top">Hide above</label><output id="topText"></output>
@@ -220,7 +219,7 @@
     <div class="row"><button id="capture" class="main"></button><button id="redo">Redo last</button></div>
   </div>
   <div id="empty"><strong></strong><p></p><button id="reopen" hidden>Open the last map</button></div>
-  <div id="busy" role="status" hidden>Sharpening this map. It takes a minute or two, and you can look around meanwhile.</div>
+  <div id="busy" hidden></div>
   <div id="toast" role="alert"></div>
   <footer id="readout"></footer>
 </main>
