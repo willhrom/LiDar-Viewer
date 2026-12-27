@@ -13,6 +13,7 @@ import numpy as np
 import clean
 import cloud
 import engine
+import laps
 import locate
 import merge
 import refine
@@ -135,7 +136,7 @@ class EngineTest(unittest.TestCase):
         try:
             app.open_file(data, "one.npz")
             app.open_file(data, "two.npz")
-            end = time.monotonic() + 40
+            end = time.monotonic() + 180
             while app.busy and time.monotonic() < end:
                 time.sleep(0.05)
             state = app.state()
@@ -423,6 +424,31 @@ class SharperSpinTest(unittest.TestCase):
         self.assertLess(wrong(guess + shift), 0.6)
 
 
+class LapsTest(unittest.TestCase):
+    def test_finds_how_the_turntable_rocked_and_slid(self):
+        real = lambda t: 16 * t + 8 * np.sin(np.radians(16 * t)) + 4 * np.sin(np.radians(23 * t))
+        turns = SpinTest().spin(real, 560)
+        rock = lambda t: 2.0 * np.sin(t / 3.1)               # degrees, within the scan plane
+        slices = []
+        for k, (start, _, points) in enumerate(turns):
+            a = np.array(points, float)
+            slices.append((16 * (start + a[:, 0] / 3600), a + [rock(start), 0]))
+        times, degrees, roll, _ = spin.solve([(s, e, p) for (s, e, _), (_, p) in zip(turns, slices)])
+        fix = np.array([roll, 0, 0, 0, 0, 0, 0])
+        level, tilt, fix = laps.level(slices, fix)
+        truth = -rock(np.arange(560) * 0.1)
+        self.assertLess(np.abs(tilt - np.median(tilt - truth) - truth).mean(), 0.3)
+        shift = refine.straighten(level, fix, np.zeros(560))
+        now, fix, motion = laps.solve(slices, tilt, fix, shift)
+        turned = np.array([np.mean(t) for t, _ in now]) + motion[:, 0]
+        off = turned - real(np.arange(560) * 0.1 + 0.05)
+        self.assertLess(np.abs(off - np.median(off)).mean(), 0.7)
+        walls = room.build(refine.rebuild(now, fix, motion))["walls"]
+        sizes = sorted(np.hypot(x2 - x1, y2 - y1) for x1, y1, x2, y2 in walls)[-4:]
+        for size, real_size in zip(sizes, (4, 4, 6, 6)):
+            self.assertAlmostEqual(size, real_size, delta=0.12)
+
+
 class ShapeTest(unittest.TestCase):
     """A 4 by 4 m room with a box in it, seen from a lidar 1 m up in the middle."""
 
@@ -451,6 +477,8 @@ class ShapeTest(unittest.TestCase):
         gap = np.where((off > 0).any(axis=1), np.linalg.norm(np.maximum(off, 0), axis=1),
                        -off.max(axis=1))
         self.assertLess(np.percentile(gap, 95), 0.03)
+        spots2, faces2 = shape.furniture([(points, (0, 0, 0))], made, 0.02, True)
+        self.assertGreater(np.ptp(spots2[:, 0]), 3.9)       # with the walls
         front = spots[spots[:, 0] < 1.02]
         self.assertGreater(np.ptp(front[:, 1]), 0.9)
 

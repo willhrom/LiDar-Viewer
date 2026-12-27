@@ -23,7 +23,7 @@ import page
 import updates
 from engine import DEMO, Engine, UserError, data_path
 
-VERSION = "5.1"
+VERSION = "5.2"
 BIGGEST_UPLOAD = 200_000_000
 
 
@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/room":
             self.answer(engine.room)
         elif path == "/shape":
-            self.answer(lambda: engine.shape_bytes("quick" in self.query))
+            self.answer(lambda: engine.shape_bytes("quick" in self.query, "all" in self.query))
         elif path == "/house":
             self.answer(engine.house)
         elif path == "/walk":
@@ -247,7 +247,7 @@ def selftest(server):
     ask("/start", {"mode": "spin"})
     time.sleep(0.5)
     ask("/capture", {})
-    end = time.monotonic() + 60
+    end = time.monotonic() + 85
     while server.engine.busy and time.monotonic() < end:
         time.sleep(0.2)
     if not (len(ask("/points")) > 100_000 and len(json.loads(ask("/room"))["walls"]) >= 4

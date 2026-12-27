@@ -44,9 +44,10 @@ def _readings(slices, least=0.25):
 
 def _surfaces(points):
     """The ceiling, the floor and the walls: [(kind, heading or 0, distance), ...]."""
-    made = room.build(points)
-    found = [("flat", 0.0, made["ceiling"]), ("flat", 0.0, made["floor"])]
-    for x1, y1, x2, y2 in made["walls"]:
+    floor, ceiling = room.levels(points)
+    made = room.find_walls([(points, np.zeros(2))], ceiling)
+    found = [("flat", 0.0, ceiling), ("flat", 0.0, floor)]
+    for x1, y1, x2, y2 in made:
         size = np.hypot(x2 - x1, y2 - y1)
         if size > 0.8:
             h = np.arctan2(x2 - x1, -(y2 - y1))
@@ -171,7 +172,10 @@ def solve(slices, fix, knots=0, stiff=0.6, rounds=(0.15, 0.10, 0.07, 0.05, 0.04,
 
 
 def rebuild(slices, fix, shift, least=0.15):
-    """Every reading of a scan as points."""
+    """Every reading of a scan as points. shift: degrees per slice, or its whole motion."""
+    if np.ndim(shift) == 2:
+        import laps
+        return laps.rebuild(slices, fix, shift, least)
     out = [np.empty((0, 3))]
     for (turn, points), more in zip(slices, shift):
         a = np.asarray(points, float).reshape(-1, 2)

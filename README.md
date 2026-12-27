@@ -44,8 +44,9 @@ again. Choose **Demo room** to try the app without a lidar.
 4. Go a little past one full circle and press **Space** again. Two or three slow circles give more
    slices and finer furniture. One recording can last seven minutes.
 
-It's fine if you push a bit unevenly: the app works out the angle of every slice from the room
-itself. That takes about half a minute. Hand-spun maps saved by an older version are solved again
+It's fine if you push unevenly, or if the turntable rocks or creeps a little: the app works out how
+the lidar was turned, tilted and moved at every slice, from the room itself. It uses the ceiling as
+its level, so keep that in view. This takes one to two minutes. Hand-spun maps saved by an older version are solved again
 when you open them; the file itself only changes if you save.
 
 **Step by step** works with the marks on `angle-guide.pdf` instead of a smooth spin.
@@ -60,7 +61,8 @@ ceiling or floor with the sliders. **Points** shows every reading. **Clean** dro
 stray dots, flattens surfaces and evens out the spacing. **Solid** draws walls, and furniture
 in the shape the lidar found, down to about 1 cm. A rough version shows first and the fine one
 replaces it after a few seconds. Sides that the lidar couldn't see stay open, so add a scan from
-another spot to fill them. Things that moved, like a ceiling fan, are left out. A walk is drawn as a plain
+another spot to fill them. Things that moved, like a ceiling fan, are left out. **Mesh** shows everything as
+it was scanned, walls and floor too, and **Solid model** then saves that mesh. A walk is drawn as a plain
 floor plan, without furniture.
 
 **Furniture planner**: place real-size furniture, drag it around, and see whether it fits.

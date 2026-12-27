@@ -163,7 +163,7 @@ class Updater:
                 self.look()
             except (OSError, ValueError, KeyError, TypeError):
                 pass                 # offline, or no release yet
-            time.sleep(6 * 3600)
+            time.sleep(600)
 
     def look(self):
         request = urllib.request.Request(LATEST, headers={

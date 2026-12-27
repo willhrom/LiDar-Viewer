@@ -124,6 +124,16 @@ async function sharpen(version) {
   try { const fine = await (await ask("/shape")).arrayBuffer(); if (known === version && app.state.map === version) { map.setShape(fine); map.wake(); } } catch { /* the quick one stays */ }
 }
 
+// The whole room as a mesh is large, so it's only made when it's asked for.
+let skinned = -1, skinning = false;
+async function mesh() {
+  if (skinning || skinned === known || !app.state.scans || app.state.flat || app.state.object) return;
+  const version = known; skinning = true; $("meshText").hidden = false; $("meshText").textContent = "Building the mesh. This can take half a minute.";
+  try { const all = await (await ask("/shape?all=1")).arrayBuffer(); if (known === version) { map.setSkin(all); skinned = version; map.wake(); } } catch (e) { toast(e.message); skinned = version; }
+  skinning = false; $("meshText").hidden = true; if (known !== version && wantsMesh()) mesh();
+}
+const wantsMesh = () => document.querySelector("[data-look=mesh]").ariaPressed === "true";
+
 async function load(s) {
   if (loading || s.map === known || s.solving || s.scan && s.scan.mode === "spin") return;
   loading = true;
@@ -133,13 +143,13 @@ async function load(s) {
     map.setKind(item && { width: 0 }); map.setPoints(await (await ask(tidy && !s.object && !s.flat && !s.scan ? "/points?clean=1" : "/points")).arrayBuffer(), more);
     if (!s.scan) {
       let room = null; if (s.scans && !item) try { room = await (await ask("/room")).json(); } catch { /* too little to build a room from yet */ }
-      if (item) { map.setObject(item); map.setLook("solid"); } else { map.setRoom(room); if (!room) map.setLook("points"); } document.querySelectorAll("[data-look=solid],[data-look=both]").forEach(b => b.disabled = !room && !item);
+      if (item) { map.setObject(item); map.setLook("solid"); } else { map.setRoom(room); if (!room) map.setLook("points"); } document.querySelectorAll("[data-look=solid],[data-look=both]").forEach(b => b.disabled = !room && !item); document.querySelector("[data-look=mesh]").disabled = !room || room.flat;
       if (room && !room.flat) map.setShape(await (await ask("/shape?quick=1")).arrayBuffer());
       map.setNotes(await (await ask("/notes")).json());
       if (item) { $("top").value = 1000; $("bottom").value = 0; map.clip(); } else if (more && s.scans) map.hideCeiling(); scansShown = s.scans; $("paint").options[3].hidden = true; if ($("paint").value === "change") $("paint").value = "height"; map.setPaint();
     }
     house(s); known = version; if (s.scans && !s.scan && !s.object && !s.flat) sharpen(version); if (tidy && document.querySelector("[data-look=points]").ariaPressed === "true") press($("look"), "look", s.object || s.flat ? "points" : "clean");
-    document.querySelector("[data-look=clean]").disabled = s.object || s.flat;
+    document.querySelector("[data-look=clean]").disabled = s.object || s.flat; if (wantsMesh()) { if (s.flat) { map.setLook("solid"); } else mesh(); }
   } catch (e) { toast(e.message); known = version; }
   loading = false; map.wake(); if (app.state.map !== known) load(app.state);
 }
@@ -156,13 +166,13 @@ document.querySelectorAll("#units button").forEach(b => b.onclick = () => send("
 document.querySelectorAll("#views button").forEach(b => b.onclick = () => setView(b.dataset.view));
 
 document.querySelectorAll("#look button").forEach(b => b.onclick = () => {
-  const want = b.dataset.look === "clean", swap = want !== tidy && (want || b.dataset.look !== "solid"); if (swap) { tidy = want; known = -1; if ($("size").value === (tidy ? "5" : "7")) { $("size").value = tidy ? 7 : 5; map.setPaint(); } }
-  map.setLook(want ? "points" : b.dataset.look); press($("look"), "look", b.dataset.look); if (swap) load(app.state);
+  const want = b.dataset.look === "clean", swap = want !== tidy && (want || b.dataset.look !== "solid" && b.dataset.look !== "mesh"); if (swap) { tidy = want; known = -1; if ($("size").value === (tidy ? "5" : "7")) { $("size").value = tidy ? 7 : 5; map.setPaint(); } }
+  map.setLook(want ? "points" : b.dataset.look); press($("look"), "look", b.dataset.look); if (swap) load(app.state); if (b.dataset.look === "mesh") mesh();
 });
 document.querySelectorAll("#cameras button").forEach(b => b.onclick = () => { map.setCamera(b.dataset.camera); b.blur(); });
 document.querySelectorAll("#measures [data-measure]").forEach(b => b.onclick = () => { if (map.hasMap()) map.setTool(b.dataset.measure); b.blur(); });
 const save = async what => {
-  try { const r = await ask("/export?type=" + what + (what === "ply" && tidy && !app.state.object && !app.state.flat ? "&clean=1" : "")); download(await r.blob(), r.headers.get("Content-Disposition").match(/"(.+)"/)[1]); } catch (e) { toast(e.message); }
+  try { const r = await ask("/export?type=" + (what === "glb" && wantsMesh() ? "skin" : what) + (what === "ply" && tidy && !app.state.object && !app.state.flat ? "&clean=1" : "")); download(await r.blob(), r.headers.get("Content-Disposition").match(/"(.+)"/)[1]); } catch (e) { toast(e.message); }
 };
 document.querySelectorAll("[data-save]").forEach(b => b.onclick = () => save(b.dataset.save)); $("failed").onclick = () => save("npz");
 button("connect", () => app.state.source ? send("/disconnect") : send("/connect", { port: $("port").value }));

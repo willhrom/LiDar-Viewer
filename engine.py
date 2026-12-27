@@ -16,6 +16,7 @@ import numpy as np
 import clean
 import cloud
 import compare
+import laps
 import locate
 import merge
 import plan
@@ -63,7 +64,7 @@ def fit_checks(checks):
     return 1.0, float((true - raw).mean())
 
 
-SOLVER = 2        # the same, for scans that were spun by hand
+SOLVER = 3        # the same, for scans that were spun by hand
 MAPPER = 3        # goes up when walks are mapped better, so that saved ones get redrawn
 
 
@@ -192,6 +193,7 @@ class Engine:
         self.finder = None           # finds the lidar on a finished map
         self.redo = []               # scans from an older version, waiting to be solved again
         self.detail = 0.01           # metres: how fine the furniture surface is
+        self._skins = (None, None)   # the same with the walls and the floor
         self._shapes = (None, None)  # the furniture surface, and which map it belongs to
         self.watching = None         # an object scan being made
         self.thing = None            # a finished object: {"made", "turns"}
@@ -885,18 +887,28 @@ class Engine:
         return found
 
     @staticmethod
-    def _follow(scan, fix, shift):
-        """Give every slice of a hand-spun scan its own angle, if that makes it sharper."""
-        was = refine.crispness(refine.rebuild(scan.slices, fix, shift))
+    def _follow(scan, first):
+        """Work out how a hand-spun scan really moved, slice by slice: (fix, motion) or None."""
+        plain = np.zeros(len(scan.slices))
+        was = refine.crispness(refine.rebuild(scan.slices, first, plain))
         try:
-            shift = refine.straighten(scan.slices, fix, shift)
-            fix, shift = refine.follow(scan.slices, fix, shift, 0.1)
+            slices, tilt, fix = laps.level(scan.slices, first)
+            turned = np.ptp([float(np.mean(t)) for t, _ in slices])
+            found = refine.solve(slices, fix, knots=int(min(40, max(14, turned / 11))), stiff=0.6)
+            shift = plain
+            if found and abs(found[0][1]) < 8 and np.abs(found[0][5:]).max() < 8:
+                fix, shift = found[:2]
+            shift = refine.straighten(slices, fix, shift)
+            _, shift = refine.follow(slices, fix, shift, 0.1)
+            slices, fix, motion = laps.solve(scan.slices, tilt, fix, shift)
         except (room.RoomError, np.linalg.LinAlgError):
             return None
-        now = refine.crispness(refine.rebuild(scan.slices, fix, shift))
-        scan.uneven = False
-        good = abs(fix[1]) < 8 and np.abs(fix[5:]).max() < 8
-        return (fix, shift) if good and now[0] < 1.02 * was[0] and now[1] > 0.95 * was[1] else None
+        now = refine.crispness(refine.rebuild(slices, fix, motion))
+        if not (np.isfinite(motion).all() and abs(fix[1]) < 8 and np.abs(fix[5:]).max() < 8
+                and now[0] < 1.02 * was[0] and now[1] > 0.95 * was[1]):
+            return None
+        scan.slices, scan.uneven = slices, False
+        return fix, motion
 
     def _solve_again(self, k):
         """Rebuild a saved scan from its raw readings, turned the way it was before."""
@@ -929,6 +941,10 @@ class Engine:
         turned = np.ptp([float(np.mean(t)) for t, _ in scan.slices]) if len(scan.slices) > 11 else 0
         if turned < 60:
             return None
+        found = self._follow(scan, first) if scan.mode == SPIN else None
+        if found:
+            fix = found[0]
+            return *found, (round(float(fix[0]), 1), round(float(fix[2]) * 1000))
         try:
             found = refine.solve(scan.slices, first, knots=int(min(40, max(14, turned / 11))),
                                  stiff=0.3 if scan.mode == STEP else 0.6)
@@ -939,11 +955,6 @@ class Engine:
             if after > 0.95 * before or abs(fix[1]) > 8 or np.abs(fix[5:]).max() > 8 \
                     or np.abs(shift).max() > 20:
                 found = None
-        if scan.mode == SPIN:
-            better = self._follow(scan, *(found[:2] if found else
-                                          (np.array(first), np.zeros(len(scan.slices)))))
-            if better:
-                found = better
         if not found:
             return None
         fix, shift = found[:2]
@@ -1081,9 +1092,20 @@ class Engine:
             self._shapes = key, made
         return made
 
-    def shape_bytes(self, quick=False):
+    def skin(self):
+        """The whole room as it was scanned, walls and all: (points, triangles)."""
+        if self.flat or self.thing or self.busy:
+            raise UserError("Finish a 3D scan first.")
+        key, made = self._skins
+        if key != self.version:
+            key = self.version
+            made = shape.furniture(self._scans3(), self.room(), max(self.detail, 0.015), True)
+            self._skins = key, made
+        return made
+
+    def shape_bytes(self, quick=False, whole=False):
         """For the window: two counts, then the points, then the triangles."""
-        points, faces = self.shape(quick)
+        points, faces = self.skin() if whole else self.shape(quick)
         return np.array([len(points), len(faces)], np.uint32).tobytes() + points.tobytes() \
             + faces.astype(np.uint32).tobytes()
 
@@ -1299,6 +1321,10 @@ class Engine:
                     tri = np.column_stack((self._in_house(tri, f["pose"]), tri[:, 2] + f["z"]))
                     parts.append((f"{f['name']} {name.lower()}", color, tri.astype(np.float32)))
             return "house.glb", room.glb_bytes(parts)
+        if kind == "skin":
+            points, faces = self.skin()
+            return "room-mesh.glb", room.glb_bytes(
+                [("Room", room.THINGS, points[faces].reshape(-1, 3))])
         if kind == "glb":
             parts = room.meshes(self.room())
             points, faces = self.shape()

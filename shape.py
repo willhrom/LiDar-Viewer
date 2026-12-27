@@ -37,7 +37,13 @@ def steady(points):
     other = np.abs(np.arange(blocks) - block[:, None]) >= 2
     past = (low > (1.06 * r + 0.10)[:, None]) & other           # all of that pass went further
     same = (low < (1.05 * r + 0.06)[:, None]) & (high > (0.95 * r - 0.06)[:, None]) & other
-    return points[past.sum(axis=1) <= same.sum(axis=1)]
+    past, same = past.sum(axis=1), same.sum(axis=1)
+    # A fan sweeps through the same places again and again, so be stricter where fans hang.
+    z = points[:, 2]
+    h, edges = np.histogram(z[z > 0.3], np.arange(0.3, 6, 0.02))
+    top = edges[h.argmax()] if h.sum() else 99
+    fan = (z > top - 0.75) & (z < top - 0.1) & (past > 0.3 * (past + same))
+    return points[(past <= same) & ~fan]
 
 
 def _view(points):
@@ -312,18 +318,21 @@ def _behind(points, origin, walls):
     return out
 
 
-def furniture(scans, room, size=0.01):
-    """Everything in a room but its walls, floor and ceiling: (points, triangles)."""
+def furniture(scans, room, size=0.01, whole=False):
+    """Everything in a room but its walls, floor and ceiling: (points, triangles).
+
+    whole: the walls, floor and ceiling too, just as they were scanned.
+    """
     while True:
         try:
-            return _furniture(scans, room, size)
+            return _furniture(scans, room, size, whole)
         except MemoryError:
             size *= 1.6
             if size > 0.05:
                 raise
 
 
-def _furniture(scans, room, size):
+def _furniture(scans, room, size, whole):
     """
     scans: [(points, (x, y, z) of the lidar), ...]. room: from room.build.
     """
@@ -338,6 +347,8 @@ def _furniture(scans, room, size):
     if not len(faces):
         return np.empty((0, 3), np.float32), np.empty((0, 3), np.uint32)
     # Leave out what the crisp walls, floor and ceiling already show.
+    if whole:
+        walls = walls[:0]
     plain = (points[:, 2] < room["floor"] + 0.05) | (points[:, 2] > room["ceiling"] - 0.09)
     for x1, y1, x2, y2 in walls:
         dx, dy = x2 - x1, y2 - y1
@@ -345,7 +356,8 @@ def _furniture(scans, room, size):
         plain |= np.hypot(points[:, 0] - x1 - t * dx, points[:, 1] - y1 - t * dy) < 0.075
     if len(walls):
         plain |= np.all([_behind(points, o, walls) for _, o in scans], axis=0)
-    faces = faces[~plain[faces].all(axis=1)]
+    if not whole:
+        faces = faces[~plain[faces].all(axis=1)]
     if not len(faces):
         return np.empty((0, 3), np.float32), np.empty((0, 3), np.uint32)
     points, faces = _pack(points, faces)

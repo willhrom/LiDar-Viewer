@@ -74,6 +74,7 @@ really square, and a diagonal one has to be long and solid to count.
     strong = tall & (cover >= 3)
     if strong.sum() < 20:
         raise RoomError("Couldn't find any walls in this scan.")
+    strong_at = np.flatnonzero(strong)
     px, py, weight = x[strong], y[strong], np.minimum(cover[strong], 7).astype(float)
     wx, wy = x[tall], y[tall]
     angles = np.arange(0, 180, 3)
@@ -81,6 +82,13 @@ really square, and a diagonal one has to be long and solid to count.
         off = np.minimum(angles % 90, 90 - angles % 90)
         angles = angles[(off == 0) | (off >= 18)]
     angles = np.radians(angles)
+    main = 0.0
+    if not strict:
+        # Nearly all walls run along two directions. Find those exactly, and look elsewhere
+        # only for a wall that is clearly there.
+        main = _main_direction(every, ceiling)
+        angles = np.concatenate(([0.0], np.radians(np.arange(9, 90, 3))))
+        angles = np.sort(np.concatenate((angles, angles + np.pi / 2)) + main)
     walls = []
 
     def seen_through(c, s, line):
@@ -108,11 +116,19 @@ really square, and a diagonal one has to be long and solid to count.
         away = min(abs(line + ox * s - oy * c) for _, _, ox, oy in cells)
         return 0.08 + 0.03 * min(max(away - 3, 0), 4)
 
+    def see_past(c, s, line, start, end, cover):
+        """Whether it only hangs from the ceiling, such as a fan: the lidar sees past it."""
+        if cover.mean() >= 5:
+            return False
+        test = seen_through(c, s, line)
+        parts = np.linspace(start, end, max(2, int((end - start) / 0.25)) + 1)
+        return np.mean([test(a, b) for a, b in zip(parts[:-1], parts[1:])]) > 0.5
+
     def edge_on(line, c, s, start, end):
         """A lidar can't see a wall that points right at it, so that's something else."""
         for _, _, ox, oy in cells:
             away, along = abs(line + ox * s - oy * c), ox * c + oy * s
-            if away > 0.2 * np.hypot(away, max(start - along, along - end, 0)):
+            if away > 0.2 and away > 0.2 * np.hypot(away, max(start - along, along - end, 0)):
                 return False
         return True
 
@@ -132,7 +148,8 @@ really square, and a diagonal one has to be long and solid to count.
         best = None
         for q in angles:
             c, s = np.cos(q), np.sin(q)
-            square = min(q % (np.pi / 2), np.pi / 2 - q % (np.pi / 2)) < 0.01
+            turn = (q - main) % (np.pi / 2)
+            square = min(turn, np.pi / 2 - turn) < 0.01
             across, along = -px * s + py * c, px * c + py * s
             bins = ((across + SPAN) / 0.04).astype(int)
             h = np.convolve(np.bincount(bins, weight, int(2 * SPAN / 0.04)), np.ones(3), "same")
@@ -146,8 +163,12 @@ really square, and a diagonal one has to be long and solid to count.
                                         seen_through(c, s, line)):
                     inside = on & (along >= start) & (along <= end)
                     score = weight[inside].sum() * (2.0 if square else 1.0)
-                    if strict and not square:
+                    if not strict and see_past(c, s, line, start, end, cover[strong_at[inside]]):
+                        continue
+                    if not square:
                         filled = len(np.unique((along[inside] / 0.1).astype(int)))
+                        if not strict and np.std(across[inside]) > 0.03:
+                            continue            # a slanted wall is thin. Clutter isn't.
                         if end - start < 1.1 or filled < 0.75 * (end - start) / 0.1:
                             continue
                         score *= 0.6
@@ -164,10 +185,66 @@ really square, and a diagonal one has to be long and solid to count.
         walls.append([q, line, start, end, best[0]])
         across, along = -px * np.sin(q) + py * np.cos(q), px * np.cos(q) + py * np.sin(q)
         used = (np.abs(across - line) < band(line, np.cos(q), np.sin(q)) + 0.09) & (along > start - 0.12) & (along < end + 0.12)
-        px, py, weight = px[~used], py[~used], weight[~used]
+        px, py, weight, strong_at = px[~used], py[~used], weight[~used], strong_at[~used]
         if len(px) < 8:
             break
-    return _join(_merge(walls))
+    walls = _merge(walls)
+    if not strict:
+        walls = _connected(_flush(walls, every, ceiling))
+    return _join(walls)
+
+
+def _main_direction(cloud, ceiling):
+    """The way that most of the walls run, in radians, 0 to a quarter turn."""
+    z = cloud[:, 2]
+    spots = np.unique(np.floor(cloud[(z < ceiling - 0.15) & (z > ceiling - 1.4), :2] / 0.02), axis=0) * 0.02
+    if len(spots) > 40000:
+        spots = spots[np.random.default_rng(0).permutation(len(spots))[:40000]]
+
+    def straight(a):
+        c, s = np.cos(a), np.sin(a)
+        return sum((np.bincount(((v + 100) / 0.03).astype(int)) ** 2.0).sum()
+                   for v in (spots[:, 0] * c + spots[:, 1] * s, spots[:, 1] * c - spots[:, 0] * s))
+    tries = np.radians(np.arange(0, 90, 0.5))
+    best = tries[np.argmax([straight(a) for a in tries])]
+    fine = best + np.radians(np.arange(-0.6, 0.61, 0.1))
+    return float(fine[np.argmax([straight(a) for a in fine])] % (np.pi / 2))
+
+
+def _flush(walls, cloud, ceiling):
+    """Move each wall exactly onto its readings: where most of them lie, to the centimetre."""
+    z = cloud[:, 2]
+    p = cloud[(z < ceiling - 0.12) & (z > ceiling - 1.9), :2]
+    for w in walls:
+        q, line, start, end = w[:4]
+        along, off = p[:, 0] * np.cos(q) + p[:, 1] * np.sin(q), p[:, 1] * np.cos(q) - p[:, 0] * np.sin(q) - line
+        on = (along > start) & (along < end) & (np.abs(off) < 0.12)
+        if on.sum() < 50:
+            continue
+        # Count places along the wall and not readings, or the nearest bit decides alone.
+        spots = np.unique(np.column_stack((np.floor(along[on] / 0.05), np.floor((off[on] + 0.2) / 0.01))), axis=0)
+        h = np.convolve(np.bincount(spots[:, 1].astype(int), minlength=42), [1, 2, 3, 2, 1], "same")
+        near = np.abs(off[on] - ((h.argmax() + 0.5) * 0.01 - 0.2)) < 0.025
+        if near.sum() > 20:
+            w[1] = line + float(np.median(off[on][near]))
+    return walls
+
+
+def _connected(walls, reach=0.45):
+    """Drop short bits that stand alone."""
+    ends = [[(a * np.cos(q) - line * np.sin(q), a * np.sin(q) + line * np.cos(q)) for a in (start, end)]
+            for q, line, start, end, _ in walls]
+    keep = []
+    for i, w in enumerate(walls):
+        near = False
+        for j, (q, line, start, end, _) in enumerate(walls):
+            if i != j:
+                for x, y in ends[i]:
+                    along, off = x * np.cos(q) + y * np.sin(q), y * np.cos(q) - x * np.sin(q) - line
+                    near |= abs(off) < reach and start - reach < along < end + reach
+        if near or w[3] - w[2] > 0.9:
+            keep.append(w)
+    return keep
 
 
 def _merge(walls):
@@ -308,6 +385,24 @@ def floor_outline(cloud, origin, walls, ceiling, steady=False):
             if wall or np.abs((sure - b + 180) % 360 - 180).min() > 12]
 
 
+def levels(cloud):
+    """The heights of the floor and the ceiling."""
+    if len(cloud) < 5000:
+        raise RoomError("There aren't enough points. Finish a scan first.")
+    h, edges = np.histogram(cloud[:, 2], np.arange(0.3, 6, 0.02))
+    ceiling = float(edges[np.argmax(h)]) + 0.01
+    below = np.sort(cloud[cloud[:, 2] < 0, 2])
+    if not len(below):
+        return ceiling - 2.4, ceiling
+    floor = float(below[min(len(below) - 1, 10)])
+    # The floor is the lowest level that many readings share. Stray ones lie below it.
+    h, edges = np.histogram(below, np.arange(floor - 0.09, 0.03, 0.02))
+    many = np.flatnonzero(h > 0.25 * h.max()) if len(h) > 9 else []
+    if len(many) and many[0] > 2 and h[many[0]] > 200 and h[many[0]] > 6 * h[many[0] - 2]:
+        floor = float(edges[many[0] + int(np.argmax(h[many[0]:many[0] + 5]))]) + 0.01
+    return floor, ceiling
+
+
 def build(scans):
     """Return the room as {"walls", "things", "outlines", "floor", "ceiling"}.
 
@@ -316,13 +411,7 @@ def build(scans):
     if isinstance(scans, np.ndarray):
         scans = [(scans, (0.0, 0.0))]
     scans = [(c, np.asarray(origin, float)) for c, origin in scans]
-    cloud = np.concatenate([c for c, _ in scans])
-    if len(cloud) < 5000:
-        raise RoomError("There aren't enough points. Finish a scan first.")
-    h, edges = np.histogram(cloud[:, 2], np.arange(0.3, 6, 0.02))
-    ceiling = float(edges[np.argmax(h)]) + 0.01
-    below = np.sort(cloud[cloud[:, 2] < 0, 2])
-    floor = float(below[min(len(below) - 1, 10)]) if len(below) else ceiling - 2.4
+    floor, ceiling = levels(np.concatenate([c for c, _ in scans]))
     walls = find_walls(scans, ceiling)
     lines = np.array(walls)
     things = {}

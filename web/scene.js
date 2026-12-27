@@ -51,7 +51,7 @@ const last = new THREE.Scene(), flatCamera = new THREE.OrthographicCamera(-1, 1,
 const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), finish); quad.frustumCulled = false; last.add(quad);
 
 const planes = [new THREE.Plane(new V(0, 0, -1), 99), new THREE.Plane(new V(0, 0, 1), 99)];
-const solid = new THREE.Group(); scene.add(solid, planner.group);
+const solid = new THREE.Group(), skin = new THREE.Group(); scene.add(solid, skin, planner.group);
 let points = null, room = null, thing = null, places = [], camera = eye, mode = "orbit", look = "points";
 let bounds = { low: -1, high: 2, x: 0, y: 0, size: 4 }, dirty = true;
 let tool = null, picks = [], marks = [], hover = null, clumps = [], saveNotes = () => {}, moving = null;
@@ -107,7 +107,7 @@ export function setRoom(r) {
   solid.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); }); solid.clear();
   dirty = true;
   if (!r) return;
-  raise(r, solid);
+  setSkin(null); raise(r, solid);
   if (r.flat) { bounds.low = r.floor; bounds.high = r.ceiling; paint.uniforms.from.value = -2; paint.uniforms.to.value = 0.5; }
   sun.position.set(bounds.x - 5, bounds.y - 7, r.ceiling + 9); sun.target.position.set(bounds.x, bounds.y, r.floor);
   const s = bounds.size * 0.85; Object.assign(sun.shadow.camera, { left: -s, right: s, top: s, bottom: -s, near: 1, far: 40 }); sun.shadow.camera.updateProjectionMatrix();
@@ -157,14 +157,23 @@ export function setObject(buffer) {
 
 // The furniture's real surface, in place of the blocks. It arrives a moment after the walls.
 export function setShape(buffer) {
-  const [n, t] = new Uint32Array(buffer, 0, 2); if (!t || !room) return;
+  const m = surface(buffer); if (!m) return;
   const blocks = solid.children.find(m => m.userData.things || m.userData.shape); if (blocks) { solid.remove(blocks); blocks.geometry.dispose(); blocks.material.dispose(); }
+  m.userData.shape = true; solid.add(m); clip();
+}
+// The whole room as one surface, walls and all.
+export function setSkin(buffer) {
+  skin.children.forEach(m => { m.geometry.dispose(); m.material.dispose(); }); skin.clear();
+  const m = buffer && surface(buffer, "#2b74a3", "#8fd0ee"); if (m) { m.castShadow = m.receiveShadow = false; m.material.emissive.set("#16405c"); skin.add(m); } dirty = true; return !!m;
+}
+function surface(buffer, from = "#3f86a6", to = "#a8dcd0") {
+  const [n, t] = new Uint32Array(buffer, 0, 2); if (!t || !room) return null;
   const g = new THREE.BufferGeometry(), xyz = new Float32Array(buffer, 8, n * 3), color = new Float32Array(n * 3);
-  const a = new THREE.Color("#3f86a6"), b = new THREE.Color("#a8dcd0"), c = new THREE.Color();
+  const a = new THREE.Color(from), b = new THREE.Color(to), c = new THREE.Color();
   for (let i = 0; i < n; i++) { c.copy(a).lerp(b, Math.min(1, Math.max(0, (xyz[3 * i + 2] - room.floor) / 2))); c.toArray(color, 3 * i); }
   g.setAttribute("position", new THREE.BufferAttribute(xyz, 3)); g.setAttribute("color", new THREE.BufferAttribute(color, 3));
   g.setIndex(new THREE.BufferAttribute(new Uint32Array(buffer, 8 + n * 12, t * 3), 1)); g.computeVertexNormals();
-  const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, side: THREE.DoubleSide, clippingPlanes: planes })); m.castShadow = m.receiveShadow = true; m.userData.shape = true; solid.add(m); clip();
+  const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, side: THREE.DoubleSide, clippingPlanes: planes })); m.castShadow = m.receiveShadow = true; return m;
 }
 
 export function clip() {
@@ -239,10 +248,10 @@ function find(e) {                       // the surface under the pointer
   }
   let best = null;
   if ((room || thing) && look !== "points") {
-    const hit = ray.intersectObjects(solid.children).find(h => h.point.z <= planes[0].constant && h.point.z >= -planes[1].constant);
+    const hit = ray.intersectObjects((look === "mesh" ? skin : solid).children).find(h => h.point.z <= planes[0].constant && h.point.z >= -planes[1].constant);
     if (hit) best = snap(hit.point, mx, my, r, hit.point.z);
   }
-  if (!best && points && look !== "solid") {
+  if (!best && points && look !== "solid" && look !== "mesh") {
     const a = points.geometry.attributes.position.array, m = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements;
     const { low, high } = { low: paint.uniforms.low.value, high: paint.uniforms.high.value }; let score = Infinity, at = -1;
     for (let i = 0; i < a.length; i += 3) {
@@ -288,7 +297,7 @@ function drawMarks() {
   if (!points) return;
   const ok = s => s[2] > -1 && s[2] < 1;
   const line = (list, close) => { const s = list.map(p => toScreen(p, w, h)); if (!s.every(ok)) return null; c.beginPath(); s.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); if (close) c.closePath(); return s; };
-  if (room && look !== "points" && mode !== "walk" && !stacked) for (const [x1, y1, x2, y2] of room.walls) {
+  if (room && look !== "points" && look !== "mesh" && mode !== "walk" && !stacked) for (const [x1, y1, x2, y2] of room.walls) {
     const size = Math.hypot(x2 - x1, y2 - y1), z = Math.min(room.ceiling, planes[0].constant), a = toScreen(new V(x1, y1, z), w, h), b = toScreen(new V(x2, y2, z), w, h);
     if (size > 0.6 && ok(a) && ok(b) && Math.hypot(a[0] - b[0], a[1] - b[1]) > 60) { c.globalAlpha = 0.92; const t = long(size); c.font = "600 14px Barlow"; tag(c, t, (a[0] + b[0]) / 2 - c.measureText(t).width / 2, (a[1] + b[1]) / 2, "#f2d693"); c.globalAlpha = 1; }
   }
@@ -316,7 +325,7 @@ export function facts() {
   readout(items);
 }
 function render() {
-  const showPoints = look !== "solid" || !room && !thing; if (points) points.visible = showPoints && !stacked; solid.visible = look !== "points" && !stacked; house.visible = !!stacked; planner.group.visible = !stacked;
+  const showPoints = look !== "solid" && look !== "mesh" || !room && !thing; skin.visible = look === "mesh" && !stacked; if (points) points.visible = showPoints && !stacked; solid.visible = look !== "points" && look !== "mesh" && !stacked; house.visible = !!stacked; planner.group.visible = !stacked;
   sun.castShadow = mode !== "plan";
   for (const m of solid.children) if (m.userData.top !== undefined) m.visible = m.userData.shown;
   renderer.setRenderTarget(target); renderer.render(scene, camera); renderer.setRenderTarget(null);
