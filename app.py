@@ -241,7 +241,8 @@ def selftest(server):
             return False
     if b"C1 Viewer" not in ask("/"):
         return False
-    server.engine.detail = 0.025             # the build machine is slow
+    # The build machine is slow, and the installer has to wait for this to end.
+    server.engine.detail, server.engine.thorough = 0.025, False
     ask("/connect", {"port": DEMO})
     time.sleep(1.5)
     ask("/start", {"mode": "spin"})

@@ -87,7 +87,7 @@ def install(version, quiet=False):
     try:
         os.makedirs(home(), exist_ok=True)
         shutil.copyfile(sys.executable, fresh)
-        end = time.monotonic() + 60
+        end = time.monotonic() + 105
         while True:                      # an older copy may still be closing
             try:
                 os.replace(fresh, exe)

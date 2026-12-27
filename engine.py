@@ -192,6 +192,7 @@ class Engine:
         self.walk_as = None          # what the walk being mapped is for
         self.finder = None           # finds the lidar on a finished map
         self.redo = []               # scans from an older version, waiting to be solved again
+        self.thorough = True         # follow a hand-spun scan slice by slice
         self.detail = 0.01           # metres: how fine the furniture surface is
         self._skins = (None, None)   # the same with the walls and the floor
         self._shapes = (None, None)  # the furniture surface, and which map it belongs to
@@ -941,7 +942,7 @@ class Engine:
         turned = np.ptp([float(np.mean(t)) for t, _ in scan.slices]) if len(scan.slices) > 11 else 0
         if turned < 60:
             return None
-        found = self._follow(scan, first) if scan.mode == SPIN else None
+        found = self._follow(scan, first) if scan.mode == SPIN and self.thorough else None
         if found:
             fix = found[0]
             return *found, (round(float(fix[0]), 1), round(float(fix[2]) * 1000))
