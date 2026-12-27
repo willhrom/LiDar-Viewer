@@ -38,6 +38,10 @@ foreach ($place in $env:C1_PLACES.Split(',')) {
 }"""
 
 
+MAPS = r"Software\Classes\.c1map"            # so that a map opens with a double click
+OPENS = r"Software\Classes\C1Viewer.Map"
+
+
 def packaged():
     """True when this is the built Windows app, not the Python source."""
     return sys.platform == "win32" and getattr(sys, "frozen", False)
@@ -80,6 +84,12 @@ def _tell(text, question=False):
     return ctypes.windll.user32.MessageBoxW(None, text, NAME, 0x24 if question else 0x30) == 6
 
 
+def _files_changed():
+    """Tell Explorer that file types have changed."""
+    import ctypes
+    ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
+
+
 def install(version, quiet=False):
     """Copy this program into place and start the copy. Returns an exit code."""
     import winreg
@@ -111,6 +121,12 @@ def install(version, quiet=False):
             for name, value in (("NoModify", 1), ("NoRepair", 1),
                                 ("EstimatedSize", os.path.getsize(exe) // 1024)):
                 winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, value)
+        for path, value in ((MAPS, "C1Viewer.Map"), (OPENS, "C1 Viewer map"),
+                            (OPENS + r"\DefaultIcon", f'"{exe}",0'),
+                            (OPENS + r"\shell\open\command", f'"{exe}" "%1"')):
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, value)
+        _files_changed()
     except (OSError, subprocess.SubprocessError) as e:
         if not quiet:
             _tell(f"{NAME} couldn't be installed. Close any open {NAME} window and try "
@@ -128,7 +144,13 @@ def uninstall(quiet=False):
         return 0
     try:
         _links(["Programs", "Desktop"])
-        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, ENTRY)
+        for path in (OPENS + r"\shell\open\command", OPENS + r"\shell\open", OPENS + r"\shell",
+                     OPENS + r"\DefaultIcon", OPENS, MAPS, ENTRY):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+            except FileNotFoundError:
+                pass
+        _files_changed()
     except FileNotFoundError:
         pass
     except (OSError, subprocess.SubprocessError):

@@ -23,7 +23,7 @@ import page
 import updates
 from engine import DEMO, Engine, UserError, data_path
 
-VERSION = "5.2"
+VERSION = "5.3"
 BIGGEST_UPLOAD = 200_000_000
 
 
@@ -287,6 +287,13 @@ def main():
                  else updates.uninstall(quiet))
     testing = "--selftest" in sys.argv
     engine = Engine(remember=not testing)
+    for path in sys.argv[1:]:                # a map that was double-clicked
+        if path.lower().endswith((".c1map", ".npz")):
+            try:
+                with open(path, "rb") as f:
+                    engine.open_file(f.read(), os.path.basename(path))
+            except (OSError, UserError) as e:
+                engine.say(f"Couldn't open {os.path.basename(path)}. {e}", True)
     server = Server(engine)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     good = True

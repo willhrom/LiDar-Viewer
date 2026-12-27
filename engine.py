@@ -930,7 +930,7 @@ class Engine:
             self.redo = self.redo[1:]
             self.version += 1
             if not self.redo:
-                self.say("Map opened, and solved again with this version's sharper scans.")
+                self.say("Map opened and sharpened. Save map keeps the sharper version.")
 
     def _refine(self, scan, adjust=None):
         """Work out exactly how the lidar sat on its stand, from the room's own surfaces."""
