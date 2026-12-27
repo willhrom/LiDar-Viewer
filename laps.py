@@ -156,7 +156,20 @@ def _table(slices, fix, motion, base):
     return table.reshape(n, 2, DOWN), middle
 
 
-def align(slices, fix, motion, rounds=4, reach=30.0, quickest=6.0):
+def _panorama(points):
+    """What a lidar at the origin would see of these points: (ACROSS, DOWN) logs of distance."""
+    r = np.maximum(np.linalg.norm(points, axis=1), 0.05)
+    a = (np.degrees(np.arctan2(points[:, 1], points[:, 0])) / 360 * ACROSS).round().astype(int) % ACROSS
+    d = np.minimum((np.arccos(np.clip(points[:, 2] / r, -1, 1)) / np.pi * DOWN).astype(int), DOWN - 1)
+    key = a * DOWN + d
+    order = np.lexsort((r, key))
+    cells, first, count = np.unique(key[order], return_index=True, return_counts=True)
+    view = np.full(ACROSS * DOWN, np.nan, np.float32)
+    view[cells] = np.log(r[order][first + count // 4])       # what's in front hides the rest
+    return view.reshape(ACROSS, DOWN)
+
+
+def align(slices, fix, motion, rounds=4, reach=30.0, quickest=6.0, anchor=None):
     """Turn every slice to where it matches what the other passes saw. Returns the motion.
 
     All angles within reach are tried, and of all ways to go through them turning only
@@ -168,12 +181,13 @@ def align(slices, fix, motion, rounds=4, reach=30.0, quickest=6.0):
     bend = 0.25 * min(1.0, 700 / n) ** 0.5
     weight = np.sin((np.arange(DOWN) + 0.5) * np.pi / DOWN).astype(np.float32)
     weight[:DOWN // 10] = weight[-(DOWN // 10):] = 0
+    known = None if anchor is None else _panorama(anchor)
     for turns in range(rounds):
         now = base + motion[:, TURN]
         table, middle = _table(slices, fix, motion, base)
         group = np.floor((now - now.min()) / 180).astype(int)
         groups = int(group.max()) + 1
-        if groups < 2:
+        if groups < 2 and anchor is None:
             break
         seen = np.full((groups, ACROSS, DOWN), np.nan, np.float32)
         for g in range(groups):
@@ -200,15 +214,18 @@ def align(slices, fix, motion, rounds=4, reach=30.0, quickest=6.0):
         for g in range(groups):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")          # cells that no other pass saw
-                rest = np.nanmedian(seen[np.arange(groups) != g], axis=0)
+                rest = np.nanmedian(seen[np.arange(groups) != g], axis=0) if groups > 1 \
+                    else np.full((ACROSS, DOWN), np.nan, np.float32)
+            if anchor is not None:             # the other scans count before its own passes
+                rest = np.where(np.isfinite(known), known, rest)
             for i in np.flatnonzero(group == g):
                 total, parts = 0, 0
                 for s in (0, 1):
                     there = rest[(spot[i] + tries + round(middle[s] / 360 * ACROSS)) % ACROSS]
                     off = np.minimum(np.abs(there - table[i, s]), 0.25)
-                    known = np.isfinite(off)
-                    total = total + np.where(known, off, 0) @ weight
-                    parts = parts + known @ weight
+                    here = np.isfinite(off)
+                    total = total + np.where(here, off, 0) @ weight
+                    parts = parts + here @ weight
                 cost[i] = np.where(parts > 8, total / np.maximum(parts, 1e-6), 0.2)
         path = _forward(cost, spot, int(quickest / 360 * ACROSS * max(1.0, 700 / n)))
         around = np.take_along_axis(cost, np.clip(path[:, None] + [-1, 0, 1], 0, len(tries) - 1), 1)
@@ -273,14 +290,15 @@ def _knots(n, every):
 
 
 def settle(slices, fix, motion, sizes=(0.3, 0.25, 0.2, 0.2, 0.15, 0.15, 0.12, 0.12, 0.10, 0.10),
-           readings=120000, firm=0.5):
+           readings=120000, firm=0.5, anchor=None):
     """Fit the mount and every slice's motion together, so that all passes agree and the
     walls come out flat, upright and square. firm: how much the walls' squareness counts.
-    Returns (fix, motion)."""
+    anchor: points of the same room from elsewhere, to be laid onto. Returns (fix, motion)."""
     n = len(slices)
     if n > refine.MOST:
         some = refine._thinned(n)
-        fix, part = settle([slices[i] for i in some], fix, motion[some], sizes, readings, firm)
+        fix, part = settle([slices[i] for i in some], fix, motion[some], sizes, readings, firm,
+                           anchor)
         change = part - motion[some]
         return fix, motion + np.stack([np.interp(np.arange(n), some, change[:, c])
                                        for c in range(5)], 1)
@@ -299,7 +317,7 @@ def settle(slices, fix, motion, sizes=(0.3, 0.25, 0.2, 0.2, 0.15, 0.15, 0.12, 0.
     many, m = ends[-1], len(fix)
     bend, step = np.diff(np.eye(n), 2, axis=0), np.diff(np.eye(n), axis=0)
     # What each kind of motion usually does: how large it gets, and how fast it changes.
-    usual, change = (None, 0.10, 0.10, 1.5, 0.3), (None, 0.025, 0.025, 0.6, 0.2)
+    usual, change = (None, 0.10 if anchor is None else 0.3, 0.10 if anchor is None else 0.3, 1.5, 0.3), (None, 0.025, 0.025, 0.6, 0.2)
     held = []
     for c in range(1, 5):
         e = np.eye(spread[c].shape[1])
@@ -316,9 +334,13 @@ def settle(slices, fix, motion, sizes=(0.3, 0.25, 0.2, 0.2, 0.15, 0.15, 0.12, 0.
             whole = base + motion[:, TURN]
             group = np.floor((whole[k] - whole.min()) / 180).astype(int)
             groups = int(group.max()) + 1
-            if groups < 2:
+            if groups < 2 and anchor is None:
                 return fix, motion
-            cube, patches = refine._patches(p, group, groups, size)
+            if anchor is None:
+                cube, patches = refine._patches(p, group, groups, size)
+            else:                              # as one more pass, which stays where it is
+                cube, patches = refine._patches(np.concatenate((p, anchor)), np.concatenate(
+                    (group, np.full(len(anchor), groups))), groups + 1, size)
             keys = cube(p)
             middle, normal, ok = np.zeros_like(p), np.zeros_like(p), np.zeros(len(p), bool)
             for g in range(groups):
@@ -455,3 +477,14 @@ def solve(slices, tilt, fix, shift):
     motion = align(now, fix, motion, 2, 10)
     fix, motion = settle(now, fix, motion, (0.2, 0.15, 0.12, 0.10, 0.10))
     return now, fix, motion
+
+
+def join(slices, fix, motion, anchor):
+    """Lay a scan onto points of the same room that were taken from other spots.
+
+    anchor: those points, as seen from this scan's own lidar. Returns (fix, motion)."""
+    anchor = anchor[np.linalg.norm(anchor, axis=1) < 8]
+    if len(anchor) > 250000:
+        anchor = anchor[np.random.default_rng(0).permutation(len(anchor))[:250000]]
+    turned = align(slices, fix, motion, 2, 24, anchor=anchor)
+    return settle(slices, fix, turned, (0.4, 0.3, 0.25, 0.2, 0.15, 0.12, 0.10), anchor=anchor)

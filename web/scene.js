@@ -192,7 +192,7 @@ export function clip() {
   dirty = true;
 }
 export function hideCeiling() {          // start with a view into the room
-  const top = (room ? room.ceiling : bounds.high) - 0.16; $("top").value = Math.round((top - bounds.low) / (bounds.high - bounds.low) * 1000); clip();
+  const top = (room ? room.ceiling : bounds.high) - 0.07; $("top").value = Math.round((top - bounds.low) / (bounds.high - bounds.low) * 1000); clip();
 }
 export function setLook(v) { look = v; press($("look"), "look", v); dirty = true; }
 export function setPaint() { paint.uniforms.mode.value = { height: 0, range: 1, scan: 2, change: 3 }[$("paint").value]; paint.uniforms.size.value = +$("size").value; $("sizeText").textContent = $("size").value; dirty = true; }
@@ -228,7 +228,7 @@ function layout(force) {
 
 // Measuring ------------------------------------------------------------------
 const STEPS = { distance: ["Click the first point.", "Click the second point."], height: ["Click a spot to measure the floor-to-ceiling height there."],
-  angle: ["Click the first side.", "Click the corner.", "Click the second side."], area: ["Click each corner of the area. Click the first corner again to finish."] };
+  angle: ["Click the first side.", "Click the corner.", "Click the second side."], area: ["Click each corner of an area, on the floor or on a wall. Click the first corner again to finish."] };
 export function setTool(v) { tool = tool === v ? null : v; picks = []; hover = null; press($("measures"), "measure", tool); canvas.style.cursor = tool ? "crosshair" : ""; tellHint(); dirty = true; }
 export function clearMarks() { marks = []; picks = []; saveNotes(); dirty = true; tellHint(); }
 function tellHint() {
@@ -242,6 +242,10 @@ function find(e) {                       // the surface under the pointer
   camera.updateMatrixWorld(); ray.setFromCamera(new THREE.Vector2(mx / r.width * 2 - 1, 1 - my / r.height * 2), camera);
   const floor = room ? room.floor : bounds.low;
   if (tool === "area" || tool === "height") {
+    if (tool === "area" && mode !== "plan") {
+      if (!picks.length) wall = wallAt(ray);          // the first corner decides which surface it is
+      if (wall) return onWall(ray, mx, my, r);
+    } else if (!picks.length) wall = null;
     if (tool === "area" || mode === "plan") {
       const hit = ray.ray.intersectPlane(new THREE.Plane(new V(0, 0, 1), -floor), new V()); return hit && snap(hit, mx, my, r, floor);
     }
@@ -265,6 +269,29 @@ function find(e) {                       // the surface under the pointer
   }
   return best;
 }
+// The wall under the pointer, or null when that's the floor or a thing.
+let wall = null;
+const around = () => room.walls.reduce((s, w) => s + Math.hypot(w[2] - w[0], w[3] - w[1]), 0);
+function wallAt(ray) {
+  if (!room || room.flat) return null;
+  const seen = [], { origin: o, direction: d } = ray.ray, floor = d.z < 0 ? (room.floor - o.z) / d.z : Infinity;
+  if (look === "solid" || look === "both" || look === "mesh") {
+    const hit = ray.intersectObjects((look === "mesh" ? skin : solid).children).find(h => h.point.z <= planes[0].constant && h.point.z >= -planes[1].constant); if (!hit) return null;
+    for (const w of room.walls) { const n = Math.hypot(w[2] - w[0], w[3] - w[1]), t = ((hit.point.x - w[0]) * (w[2] - w[0]) + (hit.point.y - w[1]) * (w[3] - w[1])) / n, off = Math.abs((hit.point.x - w[0]) * (w[3] - w[1]) - (hit.point.y - w[1]) * (w[2] - w[0])) / n; if (off < 0.13 && t > -0.12 && t < n + 0.12 && hit.point.z > room.floor + 0.04) seen.push([off, w]); }
+  } else for (const w of room.walls) {              // points have no surface, so take the wall behind them that faces us
+    const nx = w[3] - w[1], ny = w[0] - w[2], from = nx * (o.x - w[0]) + ny * (o.y - w[1]), middle = nx * (bounds.x - w[0]) + ny * (bounds.y - w[1]), t = -from / (nx * d.x + ny * d.y);
+    if (!(t > 0) || t > floor || from * middle < 0) continue;
+    const p = o.clone().addScaledVector(d, t), k = ((p.x - w[0]) * (w[2] - w[0]) + (p.y - w[1]) * (w[3] - w[1])) / (nx * nx + ny * ny); if (k > 0 && k < 1 && p.z > room.floor && p.z < room.ceiling) seen.push([t, w]);
+  }
+  return seen.sort((a, b) => a[0] - b[0])[0]?.[1] || null;
+}
+function onWall(ray, mx, my, r) {
+  const w = wall, near = q => { const s = toScreen(q, r.width, r.height); return Math.hypot(s[0] - mx, s[1] - my) < 14; };
+  if (picks.length > 2 && near(picks[0])) return picks[0];
+  for (const k of [0, 2]) for (const z of [room.floor, room.ceiling]) { const q = new V(w[k], w[k + 1], z); if (near(q)) return q; }
+  const n = new V(w[3] - w[1], w[0] - w[2], 0).normalize(), hit = ray.ray.intersectPlane(new THREE.Plane(n, -(n.x * w[0] + n.y * w[1])), new V());
+  if (hit) hit.z = Math.min(room.ceiling, Math.max(room.floor, hit.z)); return hit;
+}
 function snap(p, mx, my, r, z) {         // corners pull the pointer in
   if (tool === "area" && picks.length > 2) { const s = toScreen(picks[0], r.width, r.height); if (Math.hypot(s[0] - mx, s[1] - my) < 14) return picks[0]; }
   if (room && look !== "points" || tool === "area") for (const w of room?.walls || []) for (const k of [0, 2]) { const q = new V(w[k], w[k + 1], z), s = toScreen(q, r.width, r.height); if (Math.hypot(s[0] - mx, s[1] - my) < 13) return q; }
@@ -286,7 +313,7 @@ function place(p) {
 }
 function describe(m) {
   const [a, b, c] = m.points;
-  if (m.kind === "area") return area(Math.abs(m.points.reduce((s, u, i, q) => { const v = q[(i + 1) % q.length]; return s + u.x * v.y - v.x * u.y; }, 0)) / 2);
+  if (m.kind === "area") return area(m.points.reduce((s, u, i, q) => s.add(new V().crossVectors(u.clone().sub(q[0]), q[(i + 1) % q.length].clone().sub(q[0]))), new V()).length() / 2);
   if (m.kind === "height") return long(b.z - a.z);
   if (m.kind === "angle") return (a.clone().sub(b).angleTo(c.clone().sub(b)) / rad).toFixed(1) + "°";
   const up = Math.abs(a.z - b.z), flat = Math.hypot(a.x - b.x, a.y - b.y);
@@ -299,7 +326,7 @@ function drawMarks() {
   const line = (list, close) => { const s = list.map(p => toScreen(p, w, h)); if (!s.every(ok)) return null; c.beginPath(); s.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); if (close) c.closePath(); return s; };
   if (room && look !== "points" && look !== "mesh" && mode !== "walk" && !stacked) for (const [x1, y1, x2, y2] of room.walls) {
     const size = Math.hypot(x2 - x1, y2 - y1), z = Math.min(room.ceiling, planes[0].constant), a = toScreen(new V(x1, y1, z), w, h), b = toScreen(new V(x2, y2, z), w, h);
-    if (size > 0.6 && ok(a) && ok(b) && Math.hypot(a[0] - b[0], a[1] - b[1]) > 60) { c.globalAlpha = 0.92; const t = long(size); c.font = "600 14px Barlow"; tag(c, t, (a[0] + b[0]) / 2 - c.measureText(t).width / 2, (a[1] + b[1]) / 2, "#f2d693"); c.globalAlpha = 1; }
+    if (size > 0.6 && ok(a) && ok(b) && Math.hypot(a[0] - b[0], a[1] - b[1]) > 60) { c.globalAlpha = 0.92; const t = tool === "area" && !room.flat ? `${long(size)}, ${area(size * (room.ceiling - room.floor))}` : long(size); c.font = "600 14px Barlow"; tag(c, t, (a[0] + b[0]) / 2 - c.measureText(t).width / 2, (a[1] + b[1]) / 2, "#f2d693"); c.globalAlpha = 1; }
   }
   drawMe(c, w, h);
   for (const g of clumps) { const s = toScreen(new V(g.at[0], g.at[1], g.at[5]), w, h); if (ok(s)) tag(c, g.text, s[0] - 20, s[1] - 14, g.color); }
@@ -321,7 +348,7 @@ export function facts() {
   const items = [["Points", points.geometry.attributes.position.count.toLocaleString()]];
   if (thing) items.push(["Width", short(thing.width)], ["Depth", short(thing.depth)], ["Height", short(thing.height)], ["Volume", app.units === "m" ? (thing.volume * 1000).toFixed(2) + " L" : (thing.volume / 0.0254 ** 3).toFixed(0) + " cu in"], ["Circles", thing.circles]);
   else if (room?.flat) items.push(["Floor seen", area(room.area)], ["Walls", long(room.walls.reduce((s, w) => s + Math.hypot(w[2] - w[0], w[3] - w[1]), 0))]);
-  else if (room) items.push(["Floor seen", area(room.area)], ["Ceiling height, estimated", long(room.ceiling - room.floor)], ["Volume", volume(room.area * (room.ceiling - room.floor))], ["Walls", long(room.walls.reduce((s, w) => s + Math.hypot(w[2] - w[0], w[3] - w[1]), 0))]);
+  else if (room) items.push(["Floor seen", area(room.area)], ["Ceiling height, estimated", long(room.ceiling - room.floor)], ["Volume", volume(room.area * (room.ceiling - room.floor))], ["Walls", long(around())], ["Wall area", area(around() * (room.ceiling - room.floor))]);
   readout(items);
 }
 function render() {
@@ -371,7 +398,7 @@ canvas.addEventListener("pointerup", () => { if (moving) { moving = null; orbit.
 canvas.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY, e.button]; held = mode === "walk" ? [e.clientX, e.clientY] : null; if (held) canvas.setPointerCapture(e.pointerId); });
 canvas.addEventListener("pointermove", e => {
   if (held) { turn += (e.clientX - held[0]) * 0.004; tilt = Math.max(-1.4, Math.min(1.4, tilt + (e.clientY - held[1]) * 0.004)); held = [e.clientX, e.clientY]; aim(); }
-  else if (tool && !e.buttons && (picks.length || tool === "area")) { hover = find(e); dirty = true; }
+  else if (tool && !e.buttons && picks.length) { hover = find(e); dirty = true; }
 });
 canvas.addEventListener("pointerup", e => {
   held = null; if (!down || !tool || down[2] !== 0 || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return;

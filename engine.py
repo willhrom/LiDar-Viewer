@@ -35,6 +35,11 @@ ALERTS = "https://ntfy.sh/"    # a free service that passes messages to a phone 
 HERE = (0.0, 0.0, 0.0, 0.0)  # a pose: turn in degrees, then x, y, z in metres
 
 
+class Placed(list):
+    """A scan on the map: [cloud, pose, outline, recording]. solved: how it was moved, if known."""
+    solved = None
+
+
 class UserError(Exception):
     """Something the user can put right. The message is shown as it is."""
 
@@ -191,7 +196,7 @@ class Engine:
         self.floors, self.floor = [], 0
         self.walk_as = None          # what the walk being mapped is for
         self.finder = None           # finds the lidar on a finished map
-        self.redo = []               # scans from an older version, waiting to be solved again
+        self.again = []               # scans from an older version, waiting to be solved again
         self.thorough = True         # follow a hand-spun scan slice by slice
         self.detail = 0.01           # metres: how fine the furniture surface is
         self._skins = (None, None)   # the same with the walls and the floor
@@ -285,7 +290,7 @@ class Engine:
     def busy(self):
         return bool(self.scan and self.scan.active) or not self.finished \
             or bool(self.walk) or bool(self.watching) or bool(self.finder) \
-            or bool(self.redo)
+            or bool(self.again)
 
     def say(self, text, warn=False):
         self.note, self.warn = text, warn
@@ -335,8 +340,10 @@ class Engine:
         if adding:
             own = self.own_cloud()
             if len(own):
-                self.placed.append([own, self.pose, merge.Outline(own),
-                                    self.scan.recording if self.scan else []])
+                new = Placed([own, self.pose, merge.Outline(own), self.scan.recording])
+                if self._moved(self.scan):
+                    new.solved = self.scan.slices, self.scan.fix, self.scan.shift
+                self.placed.append(new)
         else:
             self.placed = []
         self.flat = self.thing = None
@@ -391,7 +398,7 @@ class Engine:
             if self.watching and self.watching.state == "done":
                 self._watched()
             scan = self.scan
-            again = self.redo[0] if self.redo else None
+            again = self.again[0] if self.again else None
         if again is not None:
             return self._solve_again(again)
         with self.lock:
@@ -436,6 +443,8 @@ class Engine:
             if self.placed:
                 self.say("Lining it up with your other scans")
                 text, warn = self._fit()
+                if not warn and self._unite():
+                    text += " They've been matched up closely."
         with self.lock:
             self.version += 1
             self.say(text, warn)
@@ -690,7 +699,8 @@ class Engine:
                     c = f[f"cloud{k}"].astype(float).reshape(-1, 3)
                     record = cloud.load_recording(f[f"record{k}"].tobytes())[0] \
                         if f"record{k}" in f.files else []
-                    placed.append([c, tuple(float(v) for v in pose), merge.Outline(c), record])
+                    placed.append(Placed([c, tuple(float(v) for v in pose), merge.Outline(c),
+                                          record]))
                 def saved(tag, origins):
                     def table(name, wide):
                         return f[tag + name].astype(float).reshape(-1, wide) \
@@ -737,8 +747,8 @@ class Engine:
             self.version += 1
             self.say("Map opened.")
             if meta.get("solver", 0) < SOLVER:
-                self.redo = [k for k, p in enumerate(placed) if p[3]]
-                if self.redo:
+                self.again = [k for k, p in enumerate(placed) if p[3]]
+                if self.again:
                     self.say("Map opened. Solving its scans again to make them sharper.")
             if old:
                 self._redraw(list(range(len(floors))))
@@ -914,23 +924,90 @@ class Engine:
     def _solve_again(self, k):
         """Rebuild a saved scan from its raw readings, turned the way it was before."""
         old, record = self.placed[k][0], self.placed[k][3]
-        new = None
+        new = solved = None
         try:
             scan = SavedScan(record, "")
             scan._work_out(record)
             fixed = self._refine(scan, {"roll": round(scan.roll, 1), "offset": round(scan.axis_mm)})
             if fixed:
                 new = refine.rebuild(scan.slices, fixed[0], fixed[1])
-                new = shape.face_like(new, old)
+                turned = shape.face_like(new, old)
+                solved = self._faced(scan.slices, *fixed[:2], new, turned)
+                new = turned
         except Exception:                    # then the saved points stay as they are
             traceback.print_exc()
         with self.lock:
+            last = len(self.again) == 1
             if k < len(self.placed) and self.placed[k][0] is old and new is not None:
                 self.placed[k][0], self.placed[k][2] = new, merge.Outline(new)
-            self.redo = self.redo[1:]
+                self.placed[k].solved = solved
+        if last:
+            self._unite()
+        with self.lock:
+            self.again = self.again[1:]
             self.version += 1
-            if not self.redo:
+            if not self.again:
                 self.say("Map opened and sharpened. Save map keeps the sharper version.")
+
+    @staticmethod
+    def _faced(slices, fix, motion, was, now):
+        """The motion of a scan whose points were turned from was to now, or None."""
+        dot, cross = (was[:, :2] * now[:, :2]).sum(), (was[:, 0] * now[:, 1] - was[:, 1] * now[:, 0]).sum()
+        if np.ndim(motion) != 2 or np.hypot(dot, cross) < 0.99 * (was[:, :2] ** 2).sum():
+            return None                        # not solved slice by slice, or mirrored
+        a, out = np.arctan2(cross, dot), motion.copy()
+        x, y = motion[:, laps.X], motion[:, laps.Y]
+        out[:, laps.TURN] += np.degrees(a)
+        out[:, laps.X], out[:, laps.Y] = x * np.cos(a) - y * np.sin(a), x * np.sin(a) + y * np.cos(a)
+        # The axis leans towards the room, so its lean turns along.
+        fix = np.array(fix, float)
+        fix[5], fix[6] = fix[5] * np.cos(a) + fix[6] * np.sin(a), fix[6] * np.cos(a) - fix[5] * np.sin(a)
+        return slices, fix, out
+
+    def _moved(self, scan):
+        """Whether a scan was solved slice by slice, and not changed by hand since."""
+        a = self.adjust
+        return getattr(scan, "fix", None) is not None and np.ndim(scan.shift) == 2 \
+            and not a["reverse"] and (a["roll"], a["offset"]) == tuple(scan.found)
+
+    def _unite(self):
+        """Let scans from different spots correct each other, so that they agree closely."""
+        with self.lock:
+            items = [p for p in self.placed]
+            own = self.scan if self.scan and self.scan.slices else None
+            if own:
+                cloud_ = self.own_cloud()
+                new = Placed([cloud_, self.pose, None, []])
+                new.solved = (own.slices, own.fix, own.shift) if self._moved(own) else None
+                items.append(new)
+        done = False
+        if len(items) < 2:
+            return done
+        world = [merge.place(i[0], i[1]) for i in items]
+        for k in range(len(items) - 1, -1, -1):          # the newest first
+            item = items[k]
+            if not item.solved:
+                continue
+            rest = np.concatenate([w for j, w in enumerate(world) if j != k])
+            slices, fix, motion = item.solved
+            try:
+                fix, motion = laps.join(slices, fix, motion, merge.unplace(rest, item[1]))
+                points = refine.rebuild(slices, fix, motion)
+            except (room.RoomError, np.linalg.LinAlgError):
+                continue
+            moved = merge.place(points, item[1])
+            if not np.isfinite(points).all() or abs(fix[1]) > 8 \
+                    or merge.shared(moved, rest) < merge.shared(world[k], rest):
+                continue
+            world[k], done = moved, True
+            with self.lock:
+                item.solved = slices, fix, motion
+                if own and k == len(items) - 1:
+                    own.fix, own.shift = fix, motion
+                    own.found = self.adjust["roll"], self.adjust["offset"]
+                else:
+                    item[0], item[2] = points, merge.Outline(points)
+        return done
 
     def _refine(self, scan, adjust=None):
         """Work out exactly how the lidar sat on its stand, from the room's own surfaces."""
@@ -1110,6 +1187,30 @@ class Engine:
         return np.array([len(points), len(faces)], np.uint32).tobytes() + points.tobytes() \
             + faces.astype(np.uint32).tobytes()
 
+    def add_saved(self, data, name):
+        """Add the 3D scans of a saved map to this one, as if they had just been made."""
+        if self.flat or self.thing or not (self.placed or self.scan and self.scan.slices):
+            raise UserError("Open or make a 3D map first, then add another scan to it.")
+        if not name.lower().endswith(".c1map"):
+            return self.open_file(data, name)
+        try:
+            with np.load(io.BytesIO(data), allow_pickle=False) as f:
+                records = [cloud.load_recording(f[f"record{k}"].tobytes())
+                           for k in range(len(json.loads(str(f["meta"]))["poses"]))
+                           if f"record{k}" in f.files]
+        except Exception:  # a damaged or unrelated file can fail in many ways
+            raise UserError("That isn't a C1 Viewer map.") from None
+        records = [turns for turns, kind in records if kind == SPIN]
+        if not records:
+            raise UserError("That map has no hand-spun 3D scan to add.")
+        with self.lock:
+            for turns in records:
+                scan = SavedScan(turns, name)
+                if self.busy:
+                    self.queue.append(scan)
+                else:
+                    self._begin(scan, adding=True)
+
     def open_file(self, data, name, side=None):
         if side:
             self._level(side)                # complains if there's nothing to add to
@@ -1168,7 +1269,7 @@ class Engine:
                 "floor": self.floor, "storey": self.settings["storey"],
                 "find": self.finder and {"status": self.finder.status,
                                          "floor": self.finder.floor},
-                "solving": bool(self.redo),
+                "solving": bool(self.again),
                 "canAdjust": has_scan, "canFill": bool(scan and self.finished and scan.can_fill
                                                           and s is scan.source), "before": bool(self.before), "reopen": self.has_last,
                 "accuracy": self._accuracy(), "phone": self.settings["phone"],

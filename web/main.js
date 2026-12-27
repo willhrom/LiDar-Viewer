@@ -42,9 +42,9 @@ function apply() {
   $("walkGo").textContent = !w && adding ? `Start walking the floor ${adding}` : w ? w.state === "walking" ? "Finish" : "Drawing the map" : "Start walking"; $("walkGo").disabled = w ? w.state !== "walking" : !on || !!scan; $("walkGo").classList.toggle("main", true);
   $("walkNote").textContent = w ? w.lost ? "Lost its place. Go back to a spot it has already seen, and hold still for a moment." : "" : s.source ? s.note && view === "walk" ? s.note : "" : "Connect the lidar first."; $("walkNote").classList.toggle("warn", !!w?.lost);
   if (look) { $("scan").textContent = look.state === "recording" ? "Finish" : "Working"; $("scan").disabled = look.state !== "recording" || look.saved; }
-  $("add").disabled = !!scan || !!w || !!look || s.object || s.flat || !on || !s.scans; $("next").disabled = !!scan || s.fits < 2; $("remove").disabled = !s.canRemove; $("open").disabled = !!scan || !!w || !!look;
+  $("spots").hidden = !!scan || !!w || !!look || s.object || s.flat || !s.scans || kind === "object"; $("addSaved").disabled = !!s.solving; $("add").disabled = !!s.solving || !!scan || !!w || !!look || s.object || s.flat || !on || !s.scans; $("next").disabled = !!scan || s.fits < 2; $("remove").disabled = !s.canRemove; $("open").disabled = !!scan || !!w || !!look;
   $("note").textContent = scan ? scan.saved || scan.state === "done" || scan.mode === "servo" ? scan.state === "working" || scan.state === "done" || scan.saved ? "Building the room" : `Slice ${scan.count} of ${scan.total}. Keep the room still.` : "" : s.note;
-  $("note").classList.toggle("warn", s.warn && !scan);
+  $("note").classList.toggle("warn", s.warn && !scan); $("busy").hidden = !s.solving;
   document.querySelectorAll(".needsMap").forEach(e => e.hidden = !s.scans || !!scan || !!w || !!look); document.querySelectorAll(".roomOnly").forEach(e => { if (!e.matches(".needsMap") || s.object) e.hidden = s.object; });
   for (const q of ["[data-camera=walk]", "[data-measure=height]", "[data-measure=area]", "#paint option[value=range]", "#paint option[value=scan]"]) document.querySelector(q).hidden = s.object;
   $("compareBox").hidden ||= s.flat || s.object; $("fix").hidden ||= !s.canAdjust;
@@ -135,7 +135,7 @@ async function mesh() {
 const wantsMesh = () => document.querySelector("[data-look=mesh]").ariaPressed === "true";
 
 async function load(s) {
-  if (loading || s.map === known || s.solving || s.scan && s.scan.mode === "spin") return;
+  if (loading || s.map === known || s.scan && s.scan.mode === "spin") return;
   loading = true;
   const version = s.map, now = s.flat + "" + s.object, more = s.scans !== scansShown || now !== wasKind || s.object; wasKind = now;
   try {
@@ -148,7 +148,7 @@ async function load(s) {
       map.setNotes(await (await ask("/notes")).json());
       if (item) { $("top").value = 1000; $("bottom").value = 0; map.clip(); } else if (more && s.scans) map.hideCeiling(); scansShown = s.scans; $("paint").options[3].hidden = true; if ($("paint").value === "change") $("paint").value = "height"; map.setPaint();
     }
-    house(s); known = version; if (s.scans && !s.scan && !s.object && !s.flat) sharpen(version); if (tidy && document.querySelector("[data-look=points]").ariaPressed === "true") press($("look"), "look", s.object || s.flat ? "points" : "clean");
+    house(s); known = version; if (s.scans && !s.scan && !s.object && !s.flat && !s.solving) sharpen(version); if (tidy && document.querySelector("[data-look=points]").ariaPressed === "true") press($("look"), "look", s.object || s.flat ? "points" : "clean");
     document.querySelector("[data-look=clean]").disabled = s.object || s.flat; if (wantsMesh()) { if (s.flat) { map.setLook("solid"); } else mesh(); }
   } catch (e) { toast(e.message); known = version; }
   loading = false; map.wake(); if (app.state.map !== known) load(app.state);
@@ -202,7 +202,13 @@ button("report", async e => {
 button("saveTopic", () => send("/phone", { topic: $("topic").value.trim() }).then(ok => { if (ok && $("topic").value) $("sendAlerts").checked = true; $("topic").blur(); }));
 button("testAlert", () => send("/alert", { text: "Test from C1 Viewer", test: true }).then(ok => { if (ok) toast("Test sent. Check your phone."); }));
 button("open", () => $("files").click());
-$("files").onchange = async () => { for (const f of [...$("files").files]) try { await ask("/open?name=" + encodeURIComponent(f.name), f, true); } catch (e) { toast(e.message); } $("files").value = ""; };
+async function openFiles(files) { let any = false; for (const f of files) try { await ask("/open?name=" + encodeURIComponent(f.name), f, true); any = true; } catch (e) { toast(e.message); } if (any) setView("map"); }
+button("addSaved", () => $("addFile").click());
+$("addFile").onchange = async () => { const files = [...$("addFile").files]; $("addFile").value = ""; for (const f of files) try { await ask("/open?add=1&name=" + encodeURIComponent(f.name), f, true); } catch (e) { toast(e.message); } };
+$("files").onchange = async () => { const files = [...$("files").files]; $("files").value = ""; await openFiles(files); };
+// Files can also be dropped anywhere on the window.
+addEventListener("dragover", e => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = $("open").disabled ? "none" : "copy"; } });
+addEventListener("drop", e => { if (!e.dataTransfer?.types.includes("Files")) return; e.preventDefault(); const files = [...e.dataTransfer.files]; if ($("open").disabled) toast("Finish or stop the scan first, then open the map."); else openFiles(files); });
 $("mode").onchange = apply; $("size").oninput = map.setPaint; $("paint").onchange = () => { known = -1; load(app.state); };
 $("top").oninput = () => { if (+$("top").value < +$("bottom").value + 20) $("bottom").value = $("top").value - 20; map.clip(); };
 $("bottom").oninput = () => { if (+$("bottom").value > +$("top").value - 20) $("top").value = +$("bottom").value + 20; map.clip(); };
@@ -214,7 +220,7 @@ addEventListener("keydown", e => {        // the space bar works the guide, once
 });
 
 const events = new EventSource(withKey("/events"));
-events.addEventListener("state", e => { app.state = JSON.parse(e.data); apply(); });
+events.addEventListener("state", e => { const first = !app.state; app.state = JSON.parse(e.data); if (first && app.state.scans) setView("map"); else apply(); });
 events.addEventListener("turn", e => { const b = Uint8Array.from(atob(e.data), c => c.charCodeAt(0)); session.record(b); if (!session.replaying()) live.take(b); if (app.state?.walk) walking.take(b); if (app.state?.find) map.setSeen(b); });
 events.addEventListener("here", e => { const p = JSON.parse(e.data); map.setMe(p && p[0] === app.state?.floor ? p.slice(1) : null); });
 events.onerror = () => toast("Lost touch with the app. If this stays, close this window and open C1 Viewer again.");

@@ -63,6 +63,7 @@ body[data-stage=map] #chart { display: none; }
 #guide canvas { width: 140px; height: 140px; justify-self: center; } #guideTitle { font: 500 32px/1.1 "Barlow Condensed"; } #guide .row { margin-top: 8px; }
 #empty { position: absolute; inset: 0 0 60px; display: grid; place-content: center; text-align: center; color: #dbe9ea; pointer-events: none; gap: 6px; } #empty strong { font: 500 34px/1.1 "Barlow Condensed"; } #empty p { max-width: 44ch; color: #a9c3cc; text-wrap: balance; } #empty.gone { display: none; }
 #toast { position: absolute; left: 50%; bottom: 84px; transform: translateX(-50%); background: var(--mark); color: #fff; padding: 9px 16px; border-radius: 4px; max-width: 60ch; } #toast:empty { display: none; }
+#busy { position: absolute; left: 50%; top: 52px; transform: translateX(-50%); background: #f2d693; color: var(--ink); padding: 8px 16px; border-radius: 4px; font-weight: 600; pointer-events: none; } #busy[hidden] { display: none; }
 #readout { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; gap: 2px 34px; padding: 10px 20px 12px; color: #a9c3cc; background: #0d2539d9; border-top: 1px solid #3b6076; font-size: 13px; }
 #readout b { display: block; font: 500 22px/1.15 "Barlow Condensed"; color: #f4f8f6; letter-spacing: .01em; } #readout:empty { display: none; }
 @media (max-width: 900px) { body { grid-template-columns: 250px 1fr; } .group button { width: 54px; } }

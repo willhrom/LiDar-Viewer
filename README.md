@@ -51,17 +51,26 @@ when you open them; the file itself only changes if you save.
 
 **Step by step** works with the marks on `angle-guide.pdf` instead of a smooth spin.
 
-To cover more rooms, move the lidar somewhere that still sees part of the last scan and click
-**Add another**. If it lands wrong, use **Try next fit** or **Remove last**. **Save map** keeps
+**Scan from more than one spot** to fill in what one spot can't see, such as the far side of a couch,
+or to cover more rooms. Move the lidar 3 to 6 feet, to where it still sees most of the last scan, and
+click **Scan from here**. **Add saved scan** does the same with scans from a map file. The scans are
+lined up and then correct each other, which also makes the walls more accurate. If it lands wrong, use **Try next fit** or **Remove last**. **Save map** keeps
 everything in one file, with your measurements and planned furniture. The newest map is also kept
 automatically: **Open the last map** brings it back after a restart.
 
-**Tools**: orbit, plan view or walk through it. Measure distance, height, angle and area. Hide the
+To open a saved map, double-click it in File Explorer (once the app is installed), drop it on the
+window, or use **Open map or recordings**.
+
+**Tools**: orbit, plan view or walk through it. Measure distance, height, angle and area. **Area** works on
+the floor and on walls: the first corner you click decides which. While it's on, every wall shows its
+whole area too. Hide the
 ceiling or floor with the sliders. **Points** shows every reading. **Clean** drops
 stray dots, flattens surfaces and evens out the spacing. **Solid** draws walls, and furniture
 in the shape the lidar found, down to about 1 cm. A rough version shows first and the fine one
 replaces it after a few seconds. Sides that the lidar couldn't see stay open, so add a scan from
-another spot to fill them. Things that moved, like a ceiling fan, are left out. **Mesh** shows everything as
+another spot to fill them. Things that moved, like a person
+walking by, are left out, and a running ceiling fan leaves a mess, so switch it off. Thin things that
+hang from the ceiling, like paper chains, are drawn as strands along the middle of their readings. **Mesh** shows everything as
 it was scanned, walls and floor too, and **Solid model** then saves that mesh. A walk is drawn as a plain
 floor plan, without furniture.
 

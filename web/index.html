@@ -101,8 +101,11 @@
           <option value="10">10° steps, 18 slices</option></select></div>
       <div id="tableRow"><label for="table">Arduino</label><select id="table"></select>
         <label for="passes">Passes</label><select id="passes"><option value="1">One pass</option><option value="2">Two passes, half a step apart</option></select></div>
-      <div class="row"><button id="scan" class="main">Start scan</button><button id="add">Add another</button></div>
+      <button id="scan" class="main">Start scan</button>
       <p id="note" role="status"></p>
+      <div id="spots" hidden><h3>Fill in what one spot can't see</h3>
+        <p class="help">Move the lidar 3 to 6 feet, somewhere that still sees most of this room, and scan again. The app lines the scans up and lets them correct each other.</p>
+        <div class="row"><button id="add">Scan from here</button><button id="addSaved">Add saved scan</button></div><input type="file" id="addFile" accept=".c1map,.npz" multiple hidden></div>
       <button id="fill" hidden>Fill in between the slices</button>
       <button id="failed" hidden>Save these readings</button>
       <div class="row"><button id="next">Try next fit</button><button id="remove">Remove last</button></div>
@@ -217,6 +220,7 @@
     <div class="row"><button id="capture" class="main"></button><button id="redo">Redo last</button></div>
   </div>
   <div id="empty"><strong></strong><p></p><button id="reopen" hidden>Open the last map</button></div>
+  <div id="busy" role="status" hidden>Sharpening this map. It takes a minute or two, and you can look around meanwhile.</div>
   <div id="toast" role="alert"></div>
   <footer id="readout"></footer>
 </main>

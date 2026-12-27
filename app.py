@@ -23,7 +23,7 @@ import page
 import updates
 from engine import DEMO, Engine, UserError, data_path
 
-VERSION = "5.3"
+VERSION = "5.4"
 BIGGEST_UPLOAD = 200_000_000
 
 
@@ -132,6 +132,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         data, engine = self.rfile.read(size), self.server.engine
         if self.parts.path == "/open":
+            if "add" in self.query:
+                self.answer(lambda: engine.add_saved(data, self.query.get("name", "That file")))
+                return
             self.answer(lambda: engine.open_file(
                 data, self.query.get("name", "That file"), self.query.get("side")))
             return

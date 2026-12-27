@@ -335,8 +335,8 @@ def make(room, items, marks, units, options, picture=None):
 def mark_text(mark, units):
     p = np.array(mark["points"], float)
     if mark["kind"] == "area":
-        x, y = p[:, 0], p[:, 1]
-        return area_text(abs((x * np.roll(y, -1) - np.roll(x, -1) * y).sum()) / 2, units)
+        q = p - p[0]                           # it can lie on the floor or on a wall
+        return area_text(np.linalg.norm(np.cross(q, np.roll(q, -1, axis=0)).sum(axis=0)) / 2, units)
     if mark["kind"] == "angle":
         a, b = p[0] - p[1], p[2] - p[1]
         cos = a @ b / max(np.linalg.norm(a) * np.linalg.norm(b), 1e-9)

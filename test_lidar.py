@@ -117,6 +117,11 @@ class RoomTest(unittest.TestCase):
 
 
 class MergeTest(unittest.TestCase):
+    def test_a_pose_can_be_undone(self):
+        points, pose = np.random.default_rng(0).normal(size=(50, 3)), (37.0, 1.0, -2.0, 0.3)
+        np.testing.assert_allclose(merge.unplace(merge.place(points, pose), pose), points, atol=1e-9)
+        self.assertGreater(merge.shared(points, points + 0.001), 0.8)
+
     def test_finds_a_scan_that_was_moved(self):
         c = build_cloud([(t, DemoLidar._vertical_slice(t)) for t in range(0, 180)])
         moved = merge.place(c, (-70, 0, 0, 0))
@@ -255,6 +260,14 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rows[0][3], 120)
         self.assertEqual(rows[1][1], "142 sq ft")     # 129.2 sq ft plus 10%
         self.assertEqual(report.names(28)[-2:], ["AA", "AB"])
+
+
+class MarkTest(unittest.TestCase):
+    def test_an_area_can_lie_on_a_wall(self):
+        wall = {"kind": "area", "points": [[1, 0, 0], [1, 3, 0], [1, 3, 2], [1, 0, 2]]}
+        floor = {"kind": "area", "points": [[0, 0, 1], [3, 0, 1], [3, 2, 1], [0, 2, 1]]}
+        self.assertEqual(report.mark_text(wall, "m"), report.mark_text(floor, "m"))
+        self.assertIn("6", report.mark_text(wall, "m"))
 
 
 class ObjectTest(unittest.TestCase):
@@ -481,6 +494,20 @@ class ShapeTest(unittest.TestCase):
         self.assertGreater(np.ptp(spots2[:, 0]), 3.9)       # with the walls
         front = spots[spots[:, 0] < 1.02]
         self.assertGreater(np.ptp(front[:, 1]), 0.9)
+
+    def test_a_paper_chain_becomes_a_strand(self):
+        rng, points = np.random.default_rng(2), self.room()
+        t = rng.uniform(0, 1, 1500)
+        chain = np.column_stack((-1.4 + 2 * t, np.full(1500, 0.6), 1.3 - 1.2 * t * (1 - t)))
+        way = chain / np.linalg.norm(chain, axis=1)[:, None]
+        points = np.concatenate((points, chain + rng.normal(0, 0.01, (1500, 3))
+                                 + way * rng.normal(0, 0.03, (1500, 1))))
+        spots, faces = shape.furniture([(points, (0, 0, 0))], room.build(points))
+        spots = spots[(spots[:, 2] > 0.8) & (np.abs(spots[:, 1] - 0.6) < 0.2)]
+        self.assertGreater(np.ptp(spots[:, 0]), 1.5)
+        u = np.clip((spots[:, 0] + 1.4) / 2, 0, 1)
+        off = np.hypot(spots[:, 1] - 0.6, spots[:, 2] - (1.3 - 1.2 * u * (1 - u)))
+        self.assertLess(np.percentile(off, 95), 0.05)
 
     def test_something_that_moved_is_left_out(self):
         points = self.room()

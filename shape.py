@@ -7,7 +7,10 @@ reached stays open: nothing is made up.
 """
 import numpy as np
 
+import strands
+
 ACROSS, DOWN = 600, 300             # the view from the lidar: 0.6 degrees per cell
+FINE = 0.015                        # a grid at least this fine also shows thin strands
 BLOCK = 8                           # the grid is worked out in blocks of this many cells
 MOST = 200_000_000                  # grid cells: about 2 GB of memory while it works
 
@@ -15,8 +18,7 @@ MOST = 200_000_000                  # grid cells: about 2 GB of memory while it 
 def steady(points):
     """Leave out what moved: things that were in the way once, but not on another pass.
 
-    points: one scan from its own lidar, in the order it was measured. A turning ceiling
-    fan or someone walking by gets seen straight through at another time.
+    points: one scan from its own lidar, in the order it was measured. Someone walking by gets seen straight through at another time.
     """
     n, blocks = len(points), 12
     if n < 5000:
@@ -38,12 +40,12 @@ def steady(points):
     past = (low > (1.06 * r + 0.10)[:, None]) & other           # all of that pass went further
     same = (low < (1.05 * r + 0.06)[:, None]) & (high > (0.95 * r - 0.06)[:, None]) & other
     past, same = past.sum(axis=1), same.sum(axis=1)
-    # A fan sweeps through the same places again and again, so be stricter where fans hang.
+    # Beams easily slip past a paper chain or a cable, so what hangs is kept if it was seen again.
     z = points[:, 2]
     h, edges = np.histogram(z[z > 0.3], np.arange(0.3, 6, 0.02))
     top = edges[h.argmax()] if h.sum() else 99
-    fan = (z > top - 0.75) & (z < top - 0.1) & (past > 0.3 * (past + same))
-    return points[(past <= same) & ~fan]
+    hangs = (z > top - strands.DROP) & (same > 0)
+    return points[(past <= same) | hangs]
 
 
 def _view(points):
@@ -318,6 +320,23 @@ def _behind(points, origin, walls):
     return out
 
 
+def _hung(scans, every, walls, ceiling):
+    """The surface of what hangs from the ceiling in strands, or None."""
+    loose = every[strands.hanging(every, ceiling, walls)]
+    origin = scans[0][1]
+    loose = loose[np.hypot(*(loose - origin)[:, :2].T) < 4]
+    if len(walls):
+        loose = loose[~np.all([_behind(loose, o, walls) for _, o in scans], axis=0)]
+    pieces, radius = strands.find(loose, origin, ceiling)
+    if not len(pieces):
+        return None
+    size = 0.008
+    low = pieces.min(axis=(0, 1)) - radius - 4 * size
+    grid = np.ceil((pieces.max(axis=(0, 1)) + radius + 4 * size - low) / size).astype(int) + 1
+    points, faces = _skin(strands.field(pieces, radius, low, grid, size), low, size)
+    return (_smooth(points, faces, 3), faces) if len(faces) else None
+
+
 def furniture(scans, room, size=0.01, whole=False):
     """Everything in a room but its walls, floor and ceiling: (points, triangles).
 
@@ -333,19 +352,32 @@ def furniture(scans, room, size=0.01, whole=False):
 
 
 def _furniture(scans, room, size, whole):
+    points, faces, hung = _solid(scans, room, size, whole)
+    if hung:
+        faces = np.concatenate((faces, hung[1] + len(points)))
+        points = np.concatenate((points, hung[0]))
+    return points.astype(np.float32), faces.astype(np.uint32)
+
+
+def _solid(scans, room, size, whole):
     """
     scans: [(points, (x, y, z) of the lidar), ...]. room: from room.build.
     """
     scans = [(np.asarray(p, float), np.asarray(o, float)) for p, o in scans]
     walls = np.array(room["walls"]).reshape(-1, 4)
     every = np.concatenate([p for p, _ in scans])
+    hung = None
+    if size <= FINE:                          # paper chains and the like are drawn as strands
+        hung = _hung(scans, every, walls, room["ceiling"])
+        if hung:
+            scans = [(p[~strands.hanging(p, room["ceiling"], walls)], o) for p, o in scans]
     low, high = (np.percentile(every[:, :2], q, axis=0) for q in (0.3, 99.7))
     low = np.append(low - 0.15, room["floor"] - 0.06)
     high = np.append(high + 0.15, room["ceiling"] + 0.06)
     size = max(size, float((np.prod(high - low) / MOST) ** (1 / 3)))
     points, faces = _skin(_fuse(scans, low, high, size), low, size)
     if not len(faces):
-        return np.empty((0, 3), np.float32), np.empty((0, 3), np.uint32)
+        return np.empty((0, 3)), np.empty((0, 3), int), hung
     # Leave out what the crisp walls, floor and ceiling already show.
     if whole:
         walls = walls[:0]
@@ -359,7 +391,7 @@ def _furniture(scans, room, size, whole):
     if not whole:
         faces = faces[~plain[faces].all(axis=1)]
     if not len(faces):
-        return np.empty((0, 3), np.float32), np.empty((0, 3), np.uint32)
+        return np.empty((0, 3)), np.empty((0, 3), int), hung
     points, faces = _pack(points, faces)
     # A surface seen edge on is only the gap between something near and what is behind it.
     corner = points[faces]
@@ -371,13 +403,13 @@ def _furniture(scans, room, size, whole):
         facing = np.maximum(facing, np.abs((normal * ray).sum(axis=1)) / np.linalg.norm(ray, axis=1))
     faces = faces[facing > 0.17]
     if not len(faces):
-        return np.empty((0, 3), np.float32), np.empty((0, 3), np.uint32)
+        return np.empty((0, 3)), np.empty((0, 3), int), hung
     points, faces = _pack(points, faces)
     piece = _pieces(len(points), faces)[faces[:, 0]]
     area = np.linalg.norm(np.cross(points[faces[:, 1]] - points[faces[:, 0]],
                                    points[faces[:, 2]] - points[faces[:, 0]]), axis=1) / 2
     faces = faces[np.bincount(piece, area)[piece] > 0.05]
     if not len(faces):
-        return np.empty((0, 3), np.float32), np.empty((0, 3), np.uint32)
+        return np.empty((0, 3)), np.empty((0, 3), int), hung
     points, faces = _pack(points, faces)
-    return _smooth(points, faces).astype(np.float32), faces.astype(np.uint32)
+    return _smooth(points, faces), faces, hung

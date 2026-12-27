@@ -19,6 +19,24 @@ def place(cloud, pose):
                             cloud[:, 0] * s + cloud[:, 1] * c + y, cloud[:, 2] + z))
 
 
+def unplace(cloud, pose):
+    """The other way round: points of the map as the scan at this pose would have them."""
+    turn, x, y, z = pose
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    p = cloud - (x, y, z)
+    return np.column_stack((p[:, 0] * c + p[:, 1] * s, p[:, 1] * c - p[:, 0] * s, p[:, 2]))
+
+
+def shared(cloud, others, size=0.05):
+    """How much of a scan lies where the others saw something too, of what they could share."""
+    def cubes(p, size):
+        i = np.floor(p / size).astype(np.int64) + 2000
+        return (i[:, 0] * 4000 + i[:, 1]) * 4000 + i[:, 2]
+    mine = np.unique(np.floor(cloud / size), axis=0) * size + size / 2
+    mine = mine[np.isin(cubes(mine, 0.5), np.unique(cubes(others, 0.5)))]
+    return float(np.isin(cubes(mine, size), np.unique(cubes(others, size))).mean()) if len(mine) else 0.0
+
+
 class Outline:
     """What one scan saw, reduced to upright surfaces on a floor grid."""
 
