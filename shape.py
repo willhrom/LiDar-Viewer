@@ -66,7 +66,94 @@ def _view(points):
         across, down = _slopes(np.log(view))
         across, down = (np.nan_to_num(np.clip(s, -0.3, 0.3)).ravel()[key] for s in (across, down))
         view = _averaged(key, r * np.exp(-a * across - d * down))
+    if FITS:
+        view = _fitted(points, view, np.isfinite(view))
     return view
+
+
+PATCH, FITS = 3, 3         # how many cells a flat patch reaches, and how often it's fitted
+SPREAD, ROUGH = 1.3, 1.0   # how fast its hold fades, and how uneven a surface may be to get one
+
+
+def _fitted(points, view, fill):
+    """The view again, from small flat patches laid through all readings around each cell.
+
+    On a flat surface one over the distance is exactly a dot product of the direction and one
+    vector. So for every cell that vector is fitted to the readings of the cells around it,
+    leaving out those on the other side of an edge. view: a first guess. fill: cells to do.
+    """
+    r = np.linalg.norm(points, axis=1)
+    ok = r > 0.15
+    d, r = points[ok] / r[ok, None], r[ok]
+    i = (np.arctan2(d[:, 1], d[:, 0]) / (2 * np.pi) % 1 * ACROSS).astype(int) % ACROSS
+    j = np.minimum((np.arccos(np.clip(d[:, 2], -1, 1)) / np.pi * DOWN).astype(int), DOWN - 1)
+    key = i * DOWN + j
+    # Readings of one cell that lie apart belong to different things: keep the usual one.
+    guess = view.ravel()[key]
+    near = np.abs(r / guess - 1) < 0.03 + 0.02 / guess
+    key, d, r = key[near], d[near], r[near]
+    pairs = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
+    n = ACROSS * DOWN
+    many = np.bincount(key, minlength=n).astype(np.float32)
+    sums = [np.bincount(key, d[:, a] * d[:, b], n) for a, b in pairs] \
+        + [np.bincount(key, d[:, a] / r, n) for a in range(3)]
+    sums = np.stack(sums).astype(np.float32).reshape(9, ACROSS, DOWN)
+    many = many.reshape(ACROSS, DOWN)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean = np.nan_to_num(sums[6:] / many)              # one over the distance, times the direction
+    a = (np.arange(ACROSS) + 0.5) * 2 * np.pi / ACROSS
+    e = (np.arange(DOWN) + 0.5) * np.pi / DOWN
+    way = np.stack((np.cos(a)[:, None] * np.sin(e), np.sin(a)[:, None] * np.sin(e),
+                    np.broadcast_to(np.cos(e), (ACROSS, DOWN)))).astype(np.float32)
+    inverse = np.nan_to_num(sum(way[c] * mean[c] for c in range(3)))   # of each cell's readings
+    ci, cj = np.nonzero(fill)
+    base = 1 / view[ci, cj]
+    plane = way[:, ci, cj] * base                          # at first: facing the lidar
+    across, down = _slopes(np.log(view))
+    lean = np.nan_to_num(np.clip(np.stack((across[ci, cj], down[ci, cj])), -0.3, 0.3))
+    noise = 0.006 + 0.004 / base
+    out = base.copy()
+    for turn in range(FITS):
+        H = np.zeros((9, len(ci)), np.float32)
+        total, possible, rough = (np.zeros(len(ci), np.float32) for _ in range(3))
+        for u in range(-PATCH, PATCH + 1):
+            for v in range(-PATCH, PATCH + 1):
+                if u * u + v * v > PATCH * PATCH + 1:
+                    continue
+                ni, nj = (ci + u) % ACROSS, cj + v
+                inside = (nj >= 0) & (nj < DOWN)
+                nj = np.clip(nj, 0, DOWN - 1)
+                has = many[ni, nj]
+                there = inverse[ni, nj]
+                expect = base * np.exp(-lean[0] * u - lean[1] * v) if turn == 0 \
+                    else (plane * way[:, ni, nj]).sum(axis=0)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    off = np.abs(1 / there - 1 / expect) / noise
+                loose = 5.0 if turn == 0 else 2.5
+                w = np.exp(-(u * u + v * v) / (2 * SPREAD ** 2)) * np.where(
+                    inside & (has > 0) & (there > 0) & (expect > 0), 1 / (1 + (off / loose) ** 4), 0)
+                w = np.nan_to_num(w) * np.minimum(has, 12) / np.maximum(has, 1)
+                full = np.exp(-(u * u + v * v) / (2 * SPREAD ** 2)) * (inside & (has > 0) & (there > 0))
+                possible += full
+                rough += full * np.minimum(np.nan_to_num(off, nan=4.0, posinf=4.0), 4)
+                H += w * sums[:, ni, nj]
+                total += w * has
+        # Few or lined-up readings can't tell a slant: lean on the guess before.
+        A = np.empty((len(ci), 3, 3))
+        for c, (p, q) in enumerate(pairs):
+            A[:, p, q] = A[:, q, p] = H[c]
+        hold = 0.5 * (np.pi / DOWN) ** 2
+        g = H[6:].T + hold * plane.T
+        A += np.eye(3) * hold
+        plane = np.linalg.solve(A, g[:, :, None])[:, :, 0].T.astype(np.float32)
+        out = (plane * way[:, ci, cj]).sum(axis=0)
+    good = (total > 1.5) & (out > 0) & (np.abs(base / np.maximum(out, 1e-6) - 1) < 0.08)
+    # Only smooth things are smoothed. Where the readings stray from the patch, it's detail.
+    smooth = np.clip((ROUGH - rough / np.maximum(possible, 1e-6)) / (0.5 * ROUGH), 0, 1)
+    out = base + smooth * (out - base)
+    new = view.copy()
+    new[ci[good], cj[good]] = 1 / out[good]
+    return new
 
 
 def _averaged(key, r):
@@ -82,7 +169,7 @@ def _averaged(key, r):
     view = view.reshape(ACROSS, DOWN)
     # Between slices, and between the readings of one slice. One over the distance runs
     # in a straight line along any flat surface, however slanted, so that's what is filled.
-    wide, tall = round(ACROSS / 120), round(DOWN / 100)
+    wide, tall = round(ACROSS / 46), round(DOWN / 27)
     view = np.concatenate((view[-wide - 3:], view, view[:wide + 3]))
     view = _between(view, wide)
     view = _between(view.T, tall).T

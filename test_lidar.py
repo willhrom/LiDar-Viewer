@@ -514,6 +514,14 @@ class ShapeTest(unittest.TestCase):
         front = spots[spots[:, 0] < 1.02]
         self.assertGreater(np.ptp(front[:, 1]), 0.9)
 
+    def test_flat_things_come_out_smooth(self):
+        points = self.room()
+        spots, _ = shape.furniture([(points, (0, 0, 0))], room.build(points))
+        front = spots[(np.abs(spots[:, 0] - 1) < 0.02) & (np.abs(spots[:, 1]) < 0.4)
+                      & (np.abs(spots[:, 2] + 0.65) < 0.25)]
+        self.assertGreater(len(front), 500)
+        self.assertLess(np.std(front[:, 0]), 0.0025)        # the readings scatter by 4 mm
+
     def test_a_paper_chain_becomes_a_strand(self):
         rng, points = np.random.default_rng(2), self.room()
         t = rng.uniform(0, 1, 1500)
